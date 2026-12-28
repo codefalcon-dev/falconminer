@@ -7,6 +7,7 @@
 **CODEFALCON SIGNATURE** &nbsp; · &nbsp; NVIDIA CUDA &nbsp; / &nbsp; FJAR &nbsp; / &nbsp; BC3
 
 [![Version](https://img.shields.io/badge/version-v0.1.2-51f5ff?style=flat-square)](https://github.com/codefalcon-dev/falconminer/releases/tag/v0.1.2)
+[![License: MIT](https://img.shields.io/badge/license-MIT-49edce?style=flat-square)](LICENSE)
 ![CUDA](https://img.shields.io/badge/NVIDIA-CUDA-76b900?style=flat-square)
 ![Platform](https://img.shields.io/badge/Windows%20%7C%20Linux-x86__64-a4c8df?style=flat-square)
 ![Protocol](https://img.shields.io/badge/Stratum-V1-55efbd?style=flat-square)
@@ -229,6 +230,10 @@ python -m unittest -v
 </details>
 
 Builds go to `dist/`. Tests use real CUDA devices and a loopback pool. The desktop tests skip when Tk or a display is unavailable. To export just the reviewed source files, run `python source_release.py`.
+
+## License
+
+FalconMiner is released under the [MIT License](LICENSE). Copyright © 2026 CodeFalcon.
 
 ## Credits
 

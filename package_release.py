@@ -62,6 +62,8 @@ def windows():
             str(work / "work"),
             "--add-binary",
             str(ROOT / "falcon.dll") + ";.",
+            "--add-data",
+            str(ROOT / "LICENSE") + ";.",
         ]
         for asset in ASSETS:
             cmd.extend(["--add-data", str(ROOT / asset) + ";static"])
@@ -84,6 +86,7 @@ def linux():
             "miner.py",
             "cuda.py",
             "libfalcon.so",
+            "LICENSE",
             "README.md",
             "docs/desktop.png",
             *ASSETS,

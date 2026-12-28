@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent
 FILES = (
     ".gitattributes",
     ".gitignore",
+    "LICENSE",
     "README.md",
     "docs/desktop.png",
     "build.cmd",
