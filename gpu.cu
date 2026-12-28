@@ -13,7 +13,7 @@ namespace {
 struct Work {
   Byte header[80], target[32];
 };
-constexpr int kBc3Group = 2;
+constexpr int kBc3Group = 5;
 cudaError_t ensure_windows(int id, int &threads) {
   struct Setup {
     std::mutex lock;
@@ -34,16 +34,47 @@ cudaError_t ensure_windows(int id, int &threads) {
   if (query != cudaSuccess)
     return query;
   threads = prop.major == 12 && prop.minor == 0 ? 256 : 32;
-  constexpr int entries = 4 * 16 * 65535;
-  // Bound each setup launch on display GPUs with a watchdog.
+  // Leave room for the scan stack and other applications. Allocate only
+  // on first BC3 use; a device retains its table for the CUDA context lifetime.
+  size_t free_bytes, total_bytes;
+  auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+  if (status != cudaSuccess)
+    return status;
+  PointTable table = {nullptr, 16};
+  if (threads == 256 && free_bytes >= (size_t(6) << 30)) {
+    status =
+        cudaMalloc(&table.data, size_t(Window<20>::entries) * sizeof(Point));
+    if (status == cudaSuccess)
+      table.width = 20;
+    else if (status == cudaErrorMemoryAllocation)
+      cudaGetLastError();
+    else
+      return status;
+  }
+  if (table.width == 16) {
+    status =
+        cudaMalloc(&table.data, size_t(Window<16>::entries) * sizeof(Point));
+    if (status != cudaSuccess)
+      return status;
+  }
+  int entries = table.width == 20 ? Window<20>::entries : Window<16>::entries;
   constexpr int chunk = 131072;
   for (int offset = 0; offset < entries; offset += chunk) {
-    prepare_windows<<<chunk / 32, 32>>>(offset);
-    auto status = cudaGetLastError();
+    if (table.width == 20)
+      prepare_windows<20><<<chunk / 32, 32>>>(offset, table.data);
+    else
+      prepare_windows<16><<<chunk / 32, 32>>>(offset, table.data);
+    status = cudaGetLastError();
     if (status == cudaSuccess)
       status = cudaStreamSynchronize(nullptr);
     if (status != cudaSuccess)
-      return status;
+      break;
+  }
+  if (status == cudaSuccess)
+    status = cudaMemcpyToSymbol(windows, &table, sizeof(table));
+  if (status != cudaSuccess) {
+    cudaFree(table.data);
+    return status;
   }
   setup.block_size = threads;
   return cudaSuccess;
@@ -75,11 +106,12 @@ F void submit(Word idx, Word nonce, const Byte *hash, const Work &work,
 
 // On sm_120 allow a full register budget for one 256-thread block.
 // Earlier architectures keep the build's register cap and original grid.
-template <bool BC> __global__ void
+template <bool BC>
+__global__ void
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 __launch_bounds__(256, 1)
 #endif
-scan(Work work, Word count, Result *result) {
+    scan(Work work, Word count, Result *result) {
   constexpr int K = BC ? kBc3Group : 1;
   Word idx = (blockIdx.x * blockDim.x + threadIdx.x) * K;
   if (idx >= count)
@@ -89,13 +121,15 @@ scan(Work work, Word count, Result *result) {
   first += idx;
   [[maybe_unused]] State states[K];
   if constexpr (BC) {
+    B schedule[K][8];
 #pragma unroll 1
     for (int i = 0; i < K; ++i) {
-      // Pad a partial pair for finish(), but never submit the padding.
+      // Pad a partial group for finish(), but never submit the padding.
       Word nonce = first + (idx + i < count ? i : 0);
       memcpy(work.header + 76, &nonce, 4);
-      states[i] = start_bc3(work.header);
+      states[i] = start_bc3(work.header, schedule[i]);
     }
+    middle(states, schedule);
     finish(states);
   }
 #pragma unroll 1

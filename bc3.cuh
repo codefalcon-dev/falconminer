@@ -182,10 +182,10 @@ F int tagged(Byte *p, const char (&tag)[N], const Byte *header) {
   memcpy(p + N - 1, header, 80);
   return N - 1 + 80;
 }
-F __noinline__ State start_bc3(const Byte *header) {
+F __noinline__ State start_bc3(const Byte *header, B *schedule) {
   Byte buf[256], seed[64];
   sponge(buf, tagged(buf, TAG("SHA3-512"), header), seed, 64);
-  return mix_head(seed);
+  return mix_head(seed, schedule);
 }
 F __noinline__ void end_bc3(const Byte *header, Byte *out, B v) {
   Byte buf[256], msg[340];

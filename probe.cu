@@ -27,7 +27,7 @@ int main() {
   cudaEvent_t begin, end;
   check(cudaEventCreate(&begin));
   check(cudaEventCreate(&end));
-  constexpr int count = 87040;
+  constexpr int count = 170 * 256 * kBc3Group;
   constexpr int sizes[] = {32, 64, 128, 256};
   puts("round,threads,grid,active_blocks_per_sm_limit,occupancy_ceiling_pct,kernel_ms,host_ms,hashes_s,sample_ok");
   // Rotate the order so the second launch uses the production block size.

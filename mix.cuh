@@ -423,7 +423,17 @@ F __noinline__ Point point_reference(B k, int index) {
 }
 // Fixed-base window table for the four public BC3 constants. Build once on
 // each device using the original forward operation, outside the scan kernel.
-__device__ Point windows[4][16][65535];
+struct PointTable {
+  Point *data;
+  int width;
+};
+D PointTable windows;
+template <int W> struct Window {
+  static constexpr int positions = (256 + W - 1) / W;
+  static constexpr int digits = (1 << W) - 1;
+  static constexpr int entries = 4 * positions * digits;
+};
+
 // The last BC3 rounds use the same public base on every scan.
 __device__ B fixed_powers[16][65536];
 F __noinline__ B fixed_power(B e) {
@@ -447,7 +457,7 @@ F __noinline__ U<N> small_fixed(U<N> e, const U<N> (*table)[256]) {
   return p;
 }
 
-__global__ void prepare_windows(int offset) {
+template <int W> __global__ void prepare_windows(int offset, Point *table) {
   int id = offset + blockIdx.x * blockDim.x + threadIdx.x;
   if (id < 16 * 65536) {
     int pos = id / 65536;
@@ -471,25 +481,40 @@ __global__ void prepare_windows(int offset) {
       powers64[pos][id % 256] = power<2, p64>(g64, e);
     }
   }
-  if (id >= 4 * 16 * 65535)
+  using Layout = Window<W>;
+  if (id >= Layout::entries)
     return;
-  int base_id = id / (16 * 65535), pos = id / 65535 % 16,
-      digit = id % 65535 + 1;
+  int row = id / Layout::digits;
+  int base_id = row / Layout::positions;
+  int bit = (row % Layout::positions) * W;
+  int limb = bit / 32, shift = bit % 32;
+  Word digit = id % Layout::digits + 1;
+  // The last 20-bit window contains only the top 16 bits.
+  if (limb == 7 && digit > (~0u >> shift))
+    return;
   B k = {};
-  k.v[pos / 2] = Word(digit) << (16 * (pos % 2));
-  windows[base_id][pos][digit - 1] = point_reference(k, base_id);
+  k.v[limb] = digit << shift;
+  if (shift && limb < 7)
+    k.v[limb + 1] = digit >> (32 - shift);
+  table[id] = point_reference(k, base_id);
 }
 
 struct Projective {
   B x, y, z;
 };
-F __noinline__ Projective project(B k, int index) {
+template <int W> F __noinline__ Projective project_window(B k, int index) {
   B x = {}, y = {}, z = {};
-  for (int pos = 15; pos >= 0; --pos) {
-    Word digit = (k.v[pos / 2] >> (16 * (pos % 2))) & 65535;
+  using Layout = Window<W>;
+  for (int pos = Layout::positions - 1; pos >= 0; --pos) {
+    int bit = pos * W, limb = bit / 32, shift = bit % 32;
+    Word digit = k.v[limb] >> shift;
+    if (shift && limb < 7)
+      digit |= k.v[limb + 1] << (32 - shift);
+    digit &= Layout::digits;
     if (!digit)
       continue;
-    const Point &p = windows[index][pos][digit - 1];
+    int row = index * Layout::positions + pos;
+    const Point &p = windows.data[row * Layout::digits + digit - 1];
     if (z.zero()) {
       x = p.x;
       y = p.y;
@@ -518,18 +543,9 @@ F Point affine(Projective p, B inv) {
   return {times(p.x, ii), times(p.y, times(ii, inv))};
 }
 
-// Normalize the four independent results of one round with one batch inversion.
-F __noinline__ void round_points(B h, B l, B j, B r, Point &A, Point &C,
-                                 Point &E, Point &G) {
-  Projective a = project(h, 0), c = project(l, 1), e = project(j, 2),
-             g = project(r, 3);
-  B ac = times(a.z, c.z), eg = times(e.z, g.z);
-  B inv = inverse<curve>(times(ac, eg));
-  B left = times(inv, eg), right = times(inv, ac);
-  A = affine(a, times(left, c.z));
-  C = affine(c, times(left, a.z));
-  E = affine(e, times(right, g.z));
-  G = affine(g, times(right, e.z));
+F Projective project(B k, int index) {
+  return windows.width == 20 ? project_window<20>(k, index)
+                             : project_window<16>(k, index);
 }
 template <int N> F U<N> ch(U<N> x, U<N> y, U<N> z) {
   return (x & y) ^ (~x & z);
@@ -578,7 +594,7 @@ F U<8> mixG(U<8> x, U<8> y) {
 struct State {
   B h, l;
 };
-F __noinline__ State mix_head(const Byte *data) {
+F __noinline__ State mix_head(const Byte *data, B *schedule) {
   U<2> a[8], c[8];
   for (int i = 0; i < 8; i++) {
     Wide v = 0;
@@ -628,28 +644,71 @@ F __noinline__ State mix_head(const Byte *data) {
     y = x + r + beta(s);
     x = v + S0(u ^ r ^ s);
   }
-  B n[8];
   for (int i = 0; i < 8; i++)
-    n[i] = cast<8>(m[i]);
+    schedule[i] = cast<8>(m[i]);
   B h = join(x, z), l = join(y, w);
-  for (int i = 48; i < 64; i++) {
-    int t = i % 8;
-    n[t] = beta(n[(t + 1) % 8]) + beta(n[(t + 2) % 8]) + beta(n[(t + 6) % 8]) +
-           beta(n[(t + 7) % 8]);
-    B j = power<8, P256>(h.r(245) ^ l, E256) + beta(h ^ l);
-    B k = power<8, P256>(h ^ beta(~l), E256) + mixG(h, l);
-    B r = mixG(j, k) + power<8, P256>(j, E256) + rc[i];
-    B s = mixG(r, beta(l)) + power<8, P256>(k, E256) + n[t] + ch(j, k, r);
-    Point A, C, E, G;
-    round_points(h, l, j, r, A, C, E, G);
-    l = h + mixG(j, r) + maj(k, r, s) + A.x + C.y + ch(j, A.y, C.x) +
-        beta(E.y) + G.x;
-    h = beta(k) + mixG(r, s) + S1(mul<8, P256>(j, k)) + maj(C.x, A.y, A.x) +
-        S0(E.x) + G.y;
-  }
   return {h, l};
 }
+// Keep each candidate's message schedule independent. Across the group,
+// use the existing batch normalization for all four points per candidate.
+template <int K>
+F __noinline__ void middle(State (&states)[K], B (&schedule)[K][8]) {
+  for (int i = 48; i < 64; i++) {
+    struct Row {
+      B j, k, r, s;
+      Projective a, c, e, g;
+      B ac, eg, prefix;
+    } rows[K];
+    B total = small<8>(1);
+#pragma unroll 1
+    for (int u = 0; u < K; ++u) {
+      B h = states[u].h, l = states[u].l;
+      B *n = schedule[u];
+      int t = i % 8;
+      n[t] = beta(n[(t + 1) % 8]) + beta(n[(t + 2) % 8]) +
+             beta(n[(t + 6) % 8]) + beta(n[(t + 7) % 8]);
+      B j = power<8, P256>(h.r(245) ^ l, E256) + beta(h ^ l);
+      B k = power<8, P256>(h ^ beta(~l), E256) + mixG(h, l);
+      B r = mixG(j, k) + power<8, P256>(j, E256) + rc[i];
+      B s = mixG(r, beta(l)) + power<8, P256>(k, E256) + n[t] + ch(j, k, r);
 
+      Row &row = rows[u];
+      row.j = j;
+      row.k = k;
+      row.r = r;
+      row.s = s;
+      row.a = project(h, 0);
+      row.c = project(l, 1);
+      row.e = project(j, 2);
+      row.g = project(r, 3);
+      row.ac = times(row.a.z, row.c.z);
+      row.eg = times(row.e.z, row.g.z);
+      row.prefix = total;
+      total = times(total, times(row.ac, row.eg));
+    }
+    // Walk backward to recover each row using the saved prefix products.
+    B inv = inverse<curve>(total);
+#pragma unroll 1
+    for (int u = K - 1; u >= 0; --u) {
+      Row &row = rows[u];
+      B h = states[u].h, l = states[u].l;
+      B j = row.j, k = row.k, r = row.r, s = row.s;
+      B each = times(inv, row.prefix);
+      inv = times(inv, times(row.ac, row.eg));
+      B left = times(each, row.eg), right = times(each, row.ac);
+      Point A = affine(row.a, times(left, row.c.z)),
+            C = affine(row.c, times(left, row.a.z)),
+            E = affine(row.e, times(right, row.g.z)),
+            G = affine(row.g, times(right, row.e.z));
+      l = h + mixG(j, r) + maj(k, r, s) + A.x + C.y + ch(j, A.y, C.x) +
+          beta(E.y) + G.x;
+      h = beta(k) + mixG(r, s) + S1(mul<8, P256>(j, k)) + maj(C.x, A.y, A.x) +
+          S0(E.x) + G.y;
+
+      states[u] = {h, l};
+    }
+  }
+}
 F __forceinline__ B product(B a, B b) { return mul<8, p256>(a, b); }
 
 // The final rounds use the public prime 2^256 - 36113. Batch inversion
@@ -658,7 +717,7 @@ template <int K> F __noinline__ void finish(State (&states)[K]) {
   for (int i = 0; i < 64; ++i) {
     B j[K], k[K], prefix[K];
     B total = small<8>(1);
-#pragma unroll 1
+#pragma unroll
     for (int t = 0; t < K; ++t) {
       B h = states[t].h, l = states[t].l;
       j[t] = fixed_power(h) + beta(l);
@@ -669,7 +728,7 @@ template <int K> F __noinline__ void finish(State (&states)[K]) {
         total = product(total, factor);
     }
     B inv = inverse<p256>(total);
-#pragma unroll 1
+#pragma unroll
     for (int t = K - 1; t >= 0; --t) {
       B h = states[t].h, l = states[t].l, factor = norm(k[t], p256);
       B reciprocal = {};
