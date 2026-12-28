@@ -6,7 +6,7 @@
 
 **CODEFALCON SIGNATURE** &nbsp; · &nbsp; NVIDIA CUDA &nbsp; / &nbsp; FJAR &nbsp; / &nbsp; BC3
 
-[![Version](https://img.shields.io/badge/version-v0.1.4-51f5ff?style=flat-square)](https://github.com/codefalcon-dev/falconminer/releases/tag/v0.1.4)
+[![Version](https://img.shields.io/badge/version-v0.1.5-51f5ff?style=flat-square)](https://github.com/codefalcon-dev/falconminer/releases/tag/v0.1.5)
 [![License: MIT](https://img.shields.io/badge/license-MIT-49edce?style=flat-square)](LICENSE)
 ![CUDA](https://img.shields.io/badge/NVIDIA-CUDA-76b900?style=flat-square)
 ![Platform](https://img.shields.io/badge/Windows%20%7C%20Linux-x86__64-a4c8df?style=flat-square)
@@ -24,13 +24,13 @@ Mine **FJAR with SHA3-256T** or **BC3 with BC3Hash** on one or more NVIDIA cards
 
 ## Download
 
-| Platform | FalconMiner v0.1.4 | Start here |
+| Platform | FalconMiner v0.1.5 | Start here |
 |:--|:--|:--|
-| Windows x64 | [**FalconMiner-v0.1.4.exe**](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.4/FalconMiner-v0.1.4.exe) | Double-click for the desktop app |
-| Linux x86-64 | [**FalconMiner-v0.1.4-linux-x86_64.tar.gz**](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.4/FalconMiner-v0.1.4-linux-x86_64.tar.gz) | CLI by default, optional `--gui` |
-| Source | [Source ZIP](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.4/FalconMiner-v0.1.4-source.zip) | [Build instructions](#build-from-source) |
+| Windows x64 | [**FalconMiner-v0.1.5.exe**](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.5/FalconMiner-v0.1.5.exe) | Double-click for the desktop app |
+| Linux x86-64 | [**FalconMiner-v0.1.5-linux-x86_64.tar.gz**](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.5/FalconMiner-v0.1.5-linux-x86_64.tar.gz) | CLI by default, optional `--gui` |
+| Source | [Source ZIP](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.5/FalconMiner-v0.1.5-source.zip) | [Build instructions](#build-from-source) |
 
-[SHA-256 checksums](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.4/FalconMiner-v0.1.4-SHA256SUMS) · [All releases](https://github.com/codefalcon-dev/falconminer/releases)
+[SHA-256 checksums](https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.5/FalconMiner-v0.1.5-SHA256SUMS) · [All releases](https://github.com/codefalcon-dev/falconminer/releases)
 
 **Hardware:** NVIDIA Turing or newer (compute capability 7.5+), with a compatible NVIDIA driver. The Windows build uses CUDA 13.2 and the Linux build uses CUDA 12.9. You do not need the CUDA Toolkit to run a prebuilt package. Linux needs glibc 2.34+ and Python 3.10+. Windows includes Python.
 
@@ -59,14 +59,14 @@ On Ubuntu 22.04+ or Debian 12+, paste this into **Bash**. On a rented GPU instan
 
 ### 2. Download, verify and test
 
-This installs under `$HOME/FalconMiner-v0.1.4`. The self-test checks **both algorithms on every visible GPU** without using a wallet or opening a pool connection. The commands stop if verification fails.
+This installs under `$HOME/FalconMiner-v0.1.5`. The self-test checks **both algorithms on every visible GPU** without using a wallet or opening a pool connection. The commands stop if verification fails.
 
 ```sh
 (
   set -eu
   cd "$HOME"
-  name=FalconMiner-v0.1.4
-  base=https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.4
+  name=FalconMiner-v0.1.5
+  base=https://github.com/codefalcon-dev/falconminer/releases/download/v0.1.5
   file="$name-linux-x86_64.tar.gz"
   curl -fSL --retry 3 "$base/$file" -o "$file"
   curl -fSL --retry 3 "$base/$name-SHA256SUMS" -o "$name-SHA256SUMS"
@@ -87,7 +87,7 @@ Choose **one** command block. It prompts for your **public payout address** and 
 ```sh
 (
   read -r -p "FJAR public address: " wallet
-  test -n "$wallet" && "$HOME/FalconMiner-v0.1.4/FalconMiner-v0.1.4" -a sha3-256t -u "$wallet.rig01" --devices all
+  test -n "$wallet" && "$HOME/FalconMiner-v0.1.5/FalconMiner-v0.1.5" -a sha3-256t -u "$wallet.rig01" --devices all
 )
 ```
 
@@ -96,7 +96,7 @@ Choose **one** command block. It prompts for your **public payout address** and 
 ```sh
 (
   read -r -p "BC3 public address: " wallet
-  test -n "$wallet" && "$HOME/FalconMiner-v0.1.4/FalconMiner-v0.1.4" -a bc3hash -u "$wallet.rig01" --devices 0
+  test -n "$wallet" && "$HOME/FalconMiner-v0.1.5/FalconMiner-v0.1.5" -a bc3hash -u "$wallet.rig01" --devices 0
 )
 ```
 
@@ -109,7 +109,7 @@ Choose **one** command block. It prompts for your **public payout address** and 
   read -r -p "Wallet.worker or pool username: " worker
   read -r -p "CUDA devices (all, 0, or 0,1): " cards
   test -n "$pool" && test -n "$worker" &&
-    "$HOME/FalconMiner-v0.1.4/FalconMiner-v0.1.4" -a "$algo" -o "$pool" -u "$worker" --devices "$cards"
+    "$HOME/FalconMiner-v0.1.5/FalconMiner-v0.1.5" -a "$algo" -o "$pool" -u "$worker" --devices "$cards"
 )
 ```
 
@@ -131,7 +131,7 @@ Use a graphical Linux session with a display. Tk is required; Pillow adds the he
 
 ```sh
 sudo apt-get install -y python3-tk python3-pil python3-pil.imagetk
-"$HOME/FalconMiner-v0.1.4/FalconMiner-v0.1.4" --gui
+"$HOME/FalconMiner-v0.1.5/FalconMiner-v0.1.5" --gui
 ```
 
 </details>
@@ -142,10 +142,17 @@ Both BC3Hash and SHA3-256T (FJAR, including FalconLink) tune automatically in th
 desktop app and CLI. No configuration or wallet change is needed. Each GPU tests
 batch sizes independently while submitting real work. The miner skips warm-up,
 times at least five full scans per size and uses median scan time. It favors
-shorter batches within 2% and stops exploring at 500 ms to limit stale work.
+shorter batches within 2% and uses a 500 ms latency threshold to limit stale work.
 This is a selection threshold, not a hard timeout. Pool difficulty and the
 remaining nonce range can shorten scans. A sustained 15% slowdown for 30 seconds
 triggers a new search. Starting a new session also tunes again.
+
+For desktop RTX 5090 cards, BC3 starts at 43,520 candidates and checks 38,080
+and 32,640 instead of ramping from 2,048 through 65,536. This profile is based on
+prior 400 W measurements, not a fixed batch or a power setting. It steps down
+further if all three exceed the latency threshold and respects pool limits.
+Other GPUs and FJAR retain the original sweep. The offline benchmark uses the
+same profile. This changes tuning time, not the CUDA kernel.
 
 Look for **GPU … auto** and **selected** in session activity. Share replies
 show cumulative accepted/rejected counts for the submitting GPU and actual batch
@@ -155,18 +162,18 @@ from unequal tuning windows. The miner optimizes local speed, not pool luck.
 Offline test on Linux (no shares submitted, no settings saved):
 
 ```sh
-./FalconMiner-v0.1.4 --benchmark -a bc3hash --devices 0
-./FalconMiner-v0.1.4 --benchmark -a sha3-256t --devices 0
+./FalconMiner-v0.1.5 --benchmark -a bc3hash --devices 0
+./FalconMiner-v0.1.5 --benchmark -a sha3-256t --devices 0
 ```
 
-On Windows use `.\FalconMiner-v0.1.4.exe --benchmark -a bc3hash --devices 0 | Out-Host`
+On Windows use `.\FalconMiner-v0.1.5.exe --benchmark -a bc3hash --devices 0 | Out-Host`
 in PowerShell. Stop other workloads on the test GPU for comparable measurements.
 Both releases include native sm_75, sm_86, sm_89 and sm_120 (Blackwell) code
 and retain compute_75 PTX. The hash algorithms are unchanged.
 
 ## Windows
 
-1. Download and open **FalconMiner-v0.1.4.exe**. The desktop starts idle.
+1. Download and open **FalconMiner-v0.1.5.exe**. The desktop starts idle.
 2. Select **SHA3-256T / FJAR** or **BC3Hash / BC3**. Choose **CodeFalcon Pool**, **FalconLink-Gateway** (FJAR only) or **Custom Stratum**.
 3. Enter your public address followed by a worker name, for example `ADDRESS.rig01`. Choose one or more graphics cards.
 4. Select **Start mining**. Watch for accepted shares. **Stop mining** unlocks settings; closing the window stops mining.
@@ -200,7 +207,7 @@ For FJAR, run [FalconLink-Gateway](https://github.com/codefalcon-dev/falconlink-
   read -r -p "Gateway host [127.0.0.1]: " host
   read -r -p "Gateway miner port [3333]: " port
   read -r -p "FJAR gateway payout address: " wallet
-  test -n "$wallet" && "$HOME/FalconMiner-v0.1.4/FalconMiner-v0.1.4" --falconlink \
+  test -n "$wallet" && "$HOME/FalconMiner-v0.1.5/FalconMiner-v0.1.5" --falconlink \
     -o "stratum+tcp://${host:-127.0.0.1}:${port:-3333}" -u "$wallet.rig01" --devices all
 )
 ```
@@ -210,6 +217,7 @@ For FJAR, run [FalconLink-Gateway](https://github.com/codefalcon-dev/falconlink-
 - **Hashrate:** rolling 60-second average, using the available interval while warming up. The graph covers two minutes.
 - **Accepted / rejected:** acknowledged submissions for this session. A connection closing without an answer is neither.
 - **Accepted work (session est.):** CLI and desktop show estimated H/s from pool acknowledgements across all selected GPUs. Each accepted share contributes `2^256 / (assigned pool target + 1)` expected hashes, using the target of its original job even after a difficulty change. Divide the total by elapsed session seconds including reconnects. The estimate freezes on stop and resets on the next start. It is not the local 60-second rate, a payout estimate, or a fixed-window pool statistic. Short sessions can vary widely.
+- **Recent accepted work:** the second estimate uses acknowledgements in the last 120 seconds, including downtime. During warm-up it shows the actual shorter interval. The count is for that window only; the session count is separate. The CLI also shows the combined 60-second local rate for all selected GPUs as `rig (60s)`. Compare the same windows across machines and do not add successive readings.
 - **Blocks / all time:** unique proofs meeting the job's network target that received a positive pool acknowledgement. The local `blocks.sqlite3` counter survives upgrades. It is not a chain confirmation or payout guarantee.
 
 ### Optional BC3 launch probe (source only)
@@ -250,7 +258,7 @@ Install the [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) f
 (
   set -e
   nvcc --version
-  git clone --branch v0.1.4 --depth 1 https://github.com/codefalcon-dev/falconminer.git
+  git clone --branch v0.1.5 --depth 1 https://github.com/codefalcon-dev/falconminer.git
   cd falconminer
   sh build.sh
   python3 falcon.py --self-test
@@ -264,7 +272,7 @@ Install the [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) f
 <summary><strong>Windows · Visual Studio 2022 C++ tools, CUDA Toolkit 13.2 and Python 3.10+</strong></summary>
 
 ```powershell
-git clone --branch v0.1.4 --depth 1 https://github.com/codefalcon-dev/falconminer.git
+git clone --branch v0.1.5 --depth 1 https://github.com/codefalcon-dev/falconminer.git
 Set-Location falconminer
 python -m pip install pillow "pyinstaller>=6,<7"
 .\build.cmd

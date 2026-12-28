@@ -24,6 +24,29 @@ JOB = [
 
 
 class TestTuner(unittest.TestCase):
+    def test_5090_fast_start(self):
+        name = "NVIDIA GeForce RTX 5090"
+        tuner = BatchTuner(True, name)
+        for size, duration in [(43520, 0.405), (38080, 0.399), (32640, 0.39)]:
+            for _ in range(7 if size == 43520 else 5):
+                self.assertEqual(tuner.choose(1 << 26), size)
+                tuner.observe(size, duration, 1, 1 << 26)
+        self.assertTrue(tuner.locked)
+        self.assertEqual(tuner.batch, 43520)
+        self.assertEqual(tuner.choose(18000), 16384)
+        self.assertEqual(tuner.choose(1 << 26), 43520)
+        self.assertEqual(BatchTuner(False, name).batch, 1 << 20)
+        self.assertEqual(BatchTuner(True, name + " Laptop GPU").batch, 2048)
+
+    def test_5090_latency_fallback(self):
+        tuner = BatchTuner(True, "RTX 5090")
+        for n, duration in [(43520, .65), (38080, .60), (32640, .52), (21760, .41)]:
+            for _ in range(7 if n == 43520 else 5):
+                self.assertEqual(tuner.batch, n)
+                tuner.observe(n, duration, 1, 1 << 26)
+        self.assertTrue(tuner.locked)
+        self.assertEqual(tuner.batch, 21760)
+
     def test_select_and_retune(self):
         for bc in (False, True):
             tuner = BatchTuner(bc)
@@ -60,6 +83,19 @@ class TestTuner(unittest.TestCase):
 
 
 class TestMiner(unittest.IsolatedAsyncioTestCase):
+    async def test_accepted_window(self):
+        miner = Miner()
+        miner.started = 100
+        miner.recent_work.extend([(101, 1200), (102, 2400)])
+        with patch("miner.time.monotonic", return_value=110):
+            self.assertEqual(miner.accepted_window(), (360, 2, 10))
+        with patch("miner.time.monotonic", return_value=221):
+            self.assertEqual(miner.accepted_window(), (20, 1, 120))
+            await miner.stop()
+        self.assertEqual(miner.snapshot()["accepted_window"], (20, 1, 120))
+        miner.reset()
+        self.assertEqual(miner.accepted_window(), (0, 0, 0))
+
     async def test_accepted_session_clock(self):
         miner = Miner()
         self.assertEqual(miner.accepted_hps(), 0)
@@ -119,6 +155,7 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(received(), 10)
                 self.assertEqual(miner.accepted, 2)
                 self.assertEqual(miner.accepted_work, (1 << 20) + (1 << 22))
+                self.assertEqual(miner.accepted_window()[1], 2)
             finally:
                 await miner.stop()
                 await asyncio.wait_for(done.wait(), 2)

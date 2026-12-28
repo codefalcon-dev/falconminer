@@ -57,10 +57,13 @@ async def cli(miner, args):
             done, _ = await asyncio.wait([miner.task], timeout=5)
             if not done:
                 miner.update_rates()
+                recent, count, seconds = miner.accepted_window()
                 print(
                     " | ".join(f"GPU {i}: {miner.rates[i]:,.1f} H/s" for i in miner.selected),
                     f" | 60s avg | {miner.accepted} accepted / {miner.rejected} rejected"
                     f" | accepted work (session est.): {miner.accepted_hps():,.1f} H/s"
+                    f" | rig (60s): {sum(miner.rates):,.1f} H/s"
+                    f" | accepted work ({int(seconds)}s, {count} shares): {recent:,.1f} H/s"
                     f" | lifetime blocks: {miner.blocks if miner.blocks is not None else '--'}",
                     flush=True,
                 )
@@ -81,7 +84,7 @@ def benchmark(args):
         print(f"{NAME} / {names[i]} / {args.algo} / offline", flush=True)
         cuda.selftest(i)
         bc = args.algo == "bc3hash"
-        tuner = BatchTuner(bc)
+        tuner = BatchTuner(bc, names[i])
         pos = 0
         while not tuner.locked:
             n = tuner.batch

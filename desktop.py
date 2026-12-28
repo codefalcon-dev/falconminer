@@ -608,7 +608,10 @@ class Desktop:
             self.history = s["history"]
             self.draw()
         estimate = rate(s["accepted_hps"]) if s["accepted"] else "--"
-        self.pool_rate.configure(text=f"Accepted work (session est.): {estimate}")
+        recent, count, seconds = s["accepted_window"]
+        self.pool_rate.configure(
+            text=f"Accepted: {estimate} session  /  {rate(recent)} ({int(seconds)}s, {count} shares)"
+        )
         if self.last_log != s["events"]:
             self.last_log = s["events"]
             self.log.configure(state="normal")

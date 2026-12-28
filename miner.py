@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -134,17 +135,22 @@ def prefix(job, extra):
 class BatchTuner:
     """Time live scans independently per GPU, without reserving extra nonces."""
 
-    def __init__(self, bc):
+    def __init__(self, bc, name=""):
+        self.fast_start = bc and name.strip().endswith("RTX 5090")
         self.sizes = (
             2048, 4096, 5440, 8192, 10880, 16384, 21760, 32768, 43520, 65536
         ) if bc else (
             1 << 20, 1 << 21, 1 << 22, 1 << 23, 1 << 24, 1 << 25, 1 << 26
         )
+        if self.fast_start:
+            # 6, 7 and 8 warps per SM across 170 SMs. Keep smaller fallbacks.
+            self.sizes = (2048, 4096, 5440, 8192, 10880, 16384, 21760, 32640, 38080, 43520)
         self.restart()
 
     def restart(self):
-        self.batch = self.sizes[0]
+        self.batch = self.sizes[-1] if self.fast_start else self.sizes[0]
         self.best = None
+        self.peak_rate = 0.0
         self.locked = False
         self.warmup = 2
         self.samples = []
@@ -155,7 +161,10 @@ class BatchTuner:
         # Reopen the search after a change in pool difficulty unlocks larger grids.
         ceiling = next((n for n in reversed(self.sizes) if n <= limit), 0)
         if self.ceiling != ceiling:
-            if self.batch > limit or (self.locked and self.batch == self.ceiling):
+            if self.fast_start:
+                self.restart()
+                self.batch = ceiling or self.sizes[0]
+            elif self.batch > limit or (self.locked and self.batch == self.ceiling):
                 self.restart()
             self.ceiling = ceiling
         return min(self.batch, limit)
@@ -182,10 +191,26 @@ class BatchTuner:
                 return "retuning after sustained slowdown"
             return
 
+        report = f"batch {n}: {rate:,.0f} H/s, {duration * 1000:.1f} ms"
+        if self.fast_start:
+            # Descend through the measured range. If even that is too slow,
+            # keep stepping down until a responsive launch is available.
+            if duration <= 0.5:
+                self.peak_rate = max(self.peak_rate, rate)
+                if rate * 1.02 >= self.peak_rate:
+                    self.best = rate, n
+            index = self.sizes.index(n)
+            if index and (n > 32640 or self.best is None):
+                self.batch = self.sizes[index - 1]
+                return report
+            self.best = self.best or (rate, n)
+            self.locked = True
+            self.batch = self.best[1]
+            return report + f" / selected {self.batch}"
+
         # Prefer shorter work when speeds are within measurement noise.
         if self.best is None or (duration <= 0.5 and rate > self.best[0] * 1.02):
             self.best = rate, n
-        report = f"batch {n}: {rate:,.0f} H/s, {duration * 1000:.1f} ms"
         index = self.sizes.index(n) + 1
         if duration < 0.5 and index < len(self.sizes) and self.sizes[index] <= limit:
             self.batch = self.sizes[index]
@@ -219,6 +244,8 @@ class Miner:
         self.tuners = {}
         self.batch_shares = {}
         self.accepted_work = 0.0
+        self.recent_work = deque()
+        self.final_window = (0.0, 0, 0.0)
         self.final_accepted_hps = 0.0
         self.accepted = self.rejected = self.latency = 0
         self.url = self.algo = ""
@@ -244,6 +271,25 @@ class Miner:
         elapsed = time.monotonic() - self.started
         return self.accepted_work / elapsed if elapsed > 0 else 0.0
 
+    def prune_work(self, now):
+        while self.recent_work and self.recent_work[0][0] <= now - 120:
+            self.recent_work.popleft()
+
+    def accepted_window(self):
+        """H/s, number of acknowledgements and seconds in the trailing window."""
+        if self.started is None:
+            return self.final_window
+        now = time.monotonic()
+        self.prune_work(now)
+        seconds = min(120.0, max(0.0, now - self.started))
+        work = math.fsum(value for _, value in self.recent_work)
+        return (work / seconds if seconds else 0.0, len(self.recent_work), seconds)
+
+    def finish_rates(self):
+        self.final_window = self.accepted_window()
+        self.final_accepted_hps = self.accepted_hps()
+        self.started = None
+
     def snapshot(self):
         return {
             "names": self.names,
@@ -252,6 +298,7 @@ class Miner:
             "blocks": self.blocks,
             "accepted": self.accepted,
             "accepted_hps": self.accepted_hps(),
+            "accepted_window": self.accepted_window(),
             "rejected": self.rejected,
             "latency": self.latency,
             "state": self.state,
@@ -281,7 +328,7 @@ class Miner:
         address = endpoint(url or POOLS[algo])
         self.reset()
         self.algo, self.url, self.selected = algo, url or POOLS[algo], ids
-        self.tuners = {i: BatchTuner(algo == "bc3hash") for i in ids}
+        self.tuners = {i: BatchTuner(algo == "bc3hash", self.names[i]) for i in ids}
         self.started = time.monotonic()
         self.state = "Connecting"
         self.task = asyncio.create_task(self.run(address, user.strip(), password))
@@ -292,8 +339,7 @@ class Miner:
             await asyncio.gather(self.task, return_exceptions=True)
         self.state = "Stopped"
         self.rates = [0.0] * len(self.names)
-        self.final_accepted_hps = self.accepted_hps()
-        self.started = None
+        self.finish_rates()
 
     async def run(self, address, user, password):
         host, port, secure = address
@@ -315,8 +361,7 @@ class Miner:
                 self.state = "Error"
                 self.rates = [0.0] * len(self.names)
                 self.log(str(exc))
-                self.final_accepted_hps = self.accepted_hps()
-                self.started = None
+                self.finish_rates()
                 return
             except (
                 OSError,
@@ -426,6 +471,8 @@ class Miner:
                     ok = result is True and not msg.get("error")
                     if ok:
                         self.accepted_work += work
+                        self.prune_work(now)
+                        self.recent_work.append((now, work))
                     self.accepted += int(ok)
                     self.rejected += int(not ok)
                     counts = self.batch_shares.setdefault((gpu, batch), [0, 0])
