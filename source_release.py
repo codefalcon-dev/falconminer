@@ -22,6 +22,7 @@ FILES = (
     "version.py",
     "package_release.py",
     "gpu.cu",
+    "probe.cu",
     "sha3.cuh",
     "bc3.cuh",
     "mix.cuh",

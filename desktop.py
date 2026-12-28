@@ -482,7 +482,11 @@ class Desktop:
             self.checks.append((box, selected))
         events = panel(parent)
         events.grid(row=2, column=0, sticky="nsew")
-        label(events, "Session activity", 16, WHITE, True).pack(anchor="w")
+        heading = tk.Frame(events, bg=PANEL)
+        heading.pack(fill="x")
+        label(heading, "Session activity", 16, WHITE, True).pack(side="left")
+        self.pool_rate = label(heading, "", 13, GREEN, True)
+        self.pool_rate.pack(side="right")
         self.log = tk.Text(
             events,
             height=3,
@@ -603,6 +607,8 @@ class Desktop:
         if self.history != s["history"]:
             self.history = s["history"]
             self.draw()
+        estimate = rate(s["accepted_hps"]) if s["accepted"] else "--"
+        self.pool_rate.configure(text=f"Accepted work (session est.): {estimate}")
         if self.last_log != s["events"]:
             self.last_log = s["events"]
             self.log.configure(state="normal")

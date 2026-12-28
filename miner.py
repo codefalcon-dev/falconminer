@@ -218,6 +218,8 @@ class Miner:
         self.selected = []
         self.tuners = {}
         self.batch_shares = {}
+        self.accepted_work = 0.0
+        self.final_accepted_hps = 0.0
         self.accepted = self.rejected = self.latency = 0
         self.url = self.algo = ""
         self.started = None
@@ -235,6 +237,13 @@ class Miner:
             if meter.last is not None and now - meter.last >= 2:
                 self.rates[device] = meter.add(now, now, 0)
 
+    def accepted_hps(self):
+        """Pool-acknowledged work per session second, including reconnect downtime."""
+        if self.started is None:
+            return self.final_accepted_hps
+        elapsed = time.monotonic() - self.started
+        return self.accepted_work / elapsed if elapsed > 0 else 0.0
+
     def snapshot(self):
         return {
             "names": self.names,
@@ -242,6 +251,7 @@ class Miner:
             "selected": self.selected,
             "blocks": self.blocks,
             "accepted": self.accepted,
+            "accepted_hps": self.accepted_hps(),
             "rejected": self.rejected,
             "latency": self.latency,
             "state": self.state,
@@ -282,6 +292,7 @@ class Miner:
             await asyncio.gather(self.task, return_exceptions=True)
         self.state = "Stopped"
         self.rates = [0.0] * len(self.names)
+        self.final_accepted_hps = self.accepted_hps()
         self.started = None
 
     async def run(self, address, user, password):
@@ -304,6 +315,7 @@ class Miner:
                 self.state = "Error"
                 self.rates = [0.0] * len(self.names)
                 self.log(str(exc))
+                self.final_accepted_hps = self.accepted_hps()
                 self.started = None
                 return
             except (
@@ -347,6 +359,8 @@ class Miner:
             job = {
                 "params": params,
                 "target": effective,
+                # Freeze the assigned pool target, not the easier of pool and network.
+                "share_work": (1 << 256) / (1 + int.from_bytes(target, "little")),
                 "network": network,
                 "pos": 0,
                 "extra": secrets.randbits(size * 8),
@@ -407,9 +421,11 @@ class Miner:
                     if job:
                         ready.set()
                 elif i in pending:
-                    sent, candidate, gpu, batch = pending.pop(i)
+                    sent, candidate, gpu, batch, work = pending.pop(i)
                     self.latency = round((now - sent) * 1000)
                     ok = result is True and not msg.get("error")
+                    if ok:
+                        self.accepted_work += work
                     self.accepted += int(ok)
                     self.rejected += int(not ok)
                     counts = self.batch_shares.setdefault((gpu, batch), [0, 0])
@@ -478,7 +494,7 @@ class Miner:
                     serial += 1
                     proof = bytes(answer.proofs[index])
                     candidate = proof if int.from_bytes(proof, "little") <= current["network"] else None
-                    pending[serial] = time.monotonic(), candidate, device, n
+                    pending[serial] = time.monotonic(), candidate, device, n, current["share_work"]
                     send(serial, "submit", [user, params[0], extra, params[7], f"{nonce:08x}"])
                 await writer.drain()
 

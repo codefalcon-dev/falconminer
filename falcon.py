@@ -60,6 +60,7 @@ async def cli(miner, args):
                 print(
                     " | ".join(f"GPU {i}: {miner.rates[i]:,.1f} H/s" for i in miner.selected),
                     f" | 60s avg | {miner.accepted} accepted / {miner.rejected} rejected"
+                    f" | accepted work (session est.): {miner.accepted_hps():,.1f} H/s"
                     f" | lifetime blocks: {miner.blocks if miner.blocks is not None else '--'}",
                     flush=True,
                 )

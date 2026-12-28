@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import cuda
 from miner import BatchTuner, DIFF1, Miner, RollingRate, block_target, difficulty, endpoint, prefix
@@ -59,6 +60,69 @@ class TestTuner(unittest.TestCase):
 
 
 class TestMiner(unittest.IsolatedAsyncioTestCase):
+    async def test_accepted_session_clock(self):
+        miner = Miner()
+        self.assertEqual(miner.accepted_hps(), 0)
+        miner.started = 100
+        miner.accepted_work = 12000
+        miner.state = "Reconnecting"
+        with patch("miner.time.monotonic", return_value=100):
+            self.assertEqual(miner.accepted_hps(), 0)
+        with patch("miner.time.monotonic", return_value=160):
+            self.assertEqual(miner.accepted_hps(), 200)
+        with patch("miner.time.monotonic", return_value=220):
+            await miner.stop()
+        self.assertEqual(miner.snapshot()["accepted_hps"], 100)
+        miner.reset()
+        self.assertEqual(miner.accepted_work, 0)
+        self.assertEqual(miner.accepted_hps(), 0)
+
+    async def test_out_of_order_work_across_jobs(self):
+        # Acknowledge one submission per job, newest first, including a duplicate reply.
+        miner = Miner()
+        first = (1 << 236) - 1
+        second = (1 << 234) - 1
+        done = asyncio.Event()
+
+        async def pool(reader, writer):
+            def send(**msg):
+                writer.write((json.dumps(msg) + "\n").encode())
+
+            try:
+                await reader.readline()
+                send(id=1, result=[[], "01020304", 8])
+                await reader.readline()
+                send(id=2, result=True)
+                ids = []
+                for job, target in [("a", first), ("b", second)]:
+                    send(method="mining.set_target", params=[f"{target:064x}"])
+                    send(method="mining.notify", params=[job, *JOB[1:]])
+                    while True:
+                        msg = json.loads(await reader.readline())
+                        if msg["params"][1] == job:
+                            ids.append(msg["id"])
+                            break
+                for i in (ids[1], ids[1], ids[0]):
+                    send(id=i, result=True)
+                await reader.read()
+            finally:
+                writer.close()
+                done.set()
+
+        async with await asyncio.start_server(pool, "127.0.0.1", 0) as server:
+            addr = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            miner.start("sha3-256t", addr, "wallet.rig", "x", "0")
+            try:
+                async def received():
+                    while miner.accepted < 2:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(received(), 10)
+                self.assertEqual(miner.accepted, 2)
+                self.assertEqual(miner.accepted_work, (1 << 20) + (1 << 22))
+            finally:
+                await miner.stop()
+                await asyncio.wait_for(done.wait(), 2)
+
     def test_rolling_rate(self):
         meter = RollingRate()
         self.assertEqual(meter.add(0, 1, 100), 100)
@@ -170,6 +234,9 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                         self.assertLessEqual(
                             int.from_bytes(data, "little"), max(target, block_target(job_params[6]))
                         )
+                    if len(shares) == 1:
+                        # A pending job retains its original target until the next notify.
+                        send(method="mining.set_difficulty", params=[2])
                     send(id=msg["id"], result=len(shares) != 1)
                     if len(shares) >= 2 and not ready.done():
                         ready.set_result(True)
@@ -194,6 +261,8 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(0.02)
                 self.assertTrue(miner.accepted)
+                self.assertEqual(miner.accepted_work, miner.accepted * ((1 << 256) / (target + 1)))
+                self.assertGreater(miner.snapshot()["accepted_hps"], 0)
                 self.assertEqual(miner.rejected, 1)
                 self.assertEqual(sum(a for a, _ in miner.batch_shares.values()), miner.accepted)
                 self.assertEqual(sum(r for _, r in miner.batch_shares.values()), miner.rejected)
@@ -233,6 +302,7 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(miner.state, "Reconnecting")
                 self.assertTrue(any("unanswered" in entry for entry in miner.events))
                 self.assertEqual(miner.accepted + miner.rejected, 0)
+                self.assertEqual(miner.accepted_work, 0)
             finally:
                 await miner.stop()
 
