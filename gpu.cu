@@ -1,8 +1,8 @@
 #include <cstring>
 #include <cuda_runtime.h>
-#include <stdint.h>
+#include <map>
 #include <mutex>
-#include <set>
+#include <stdint.h>
 namespace {
 // clang-format off
 #include "sha3.cuh"
@@ -13,20 +13,33 @@ namespace {
 struct Work {
   Byte header[80], target[32];
 };
+constexpr int kBc3Group = 2;
 cudaError_t ensure_windows(int id) {
-  static std::mutex lock;
-  static std::set<int> ready;
-  std::lock_guard<std::mutex> guard(lock);
-  if (ready.count(id))
+  struct Setup {
+    std::mutex lock;
+    bool ready = false;
+  };
+  static std::map<int, Setup> devices;
+  static std::mutex registry;
+  std::unique_lock<std::mutex> lookup(registry);
+  Setup &setup = devices[id];
+  lookup.unlock();
+  std::lock_guard<std::mutex> guard(setup.lock);
+  if (setup.ready)
     return cudaSuccess;
-  constexpr int entries = 4 * 32 * 255;
-  prepare_windows<<<entries / 32, 32>>>();
-  auto status = cudaGetLastError();
-  if (status == cudaSuccess)
-    status = cudaStreamSynchronize(nullptr);
-  if (status == cudaSuccess)
-    ready.insert(id);
-  return status;
+  constexpr int entries = 4 * 16 * 65535;
+  // Bound each setup launch on display GPUs with a watchdog.
+  constexpr int chunk = 131072;
+  for (int offset = 0; offset < entries; offset += chunk) {
+    prepare_windows<<<chunk / 32, 32>>>(offset);
+    auto status = cudaGetLastError();
+    if (status == cudaSuccess)
+      status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess)
+      return status;
+  }
+  setup.ready = true;
+  return cudaSuccess;
 }
 } // namespace
 // Public ABI: internal linkage here can hide fm_scan_v2 on Linux.
@@ -36,19 +49,8 @@ struct Result {
   Byte proofs[64][32];
 };
 namespace {
-template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
-  Word idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= count)
-    return;
-  Word nonce;
-  memcpy(&nonce, work.header + 76, 4);
-  nonce += idx;
-  memcpy(work.header + 76, &nonce, 4);
-  Byte hash[32];
-  if (BC)
-    bc3(work.header, hash);
-  else
-    sha3_256t(work.header, hash);
+F void submit(Word idx, Word nonce, const Byte *hash, const Work &work,
+              Result *result) {
   if (idx == 0)
     memcpy(result->sample, hash, 32);
   for (int i = 31; i >= 0; --i) {
@@ -61,6 +63,38 @@ template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
   if (pos < 64) {
     result->nonce[pos] = nonce;
     memcpy(result->proofs[pos], hash, 32);
+  }
+}
+
+template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
+  constexpr int K = BC ? kBc3Group : 1;
+  Word idx = (blockIdx.x * blockDim.x + threadIdx.x) * K;
+  if (idx >= count)
+    return;
+  Word first;
+  memcpy(&first, work.header + 76, 4);
+  first += idx;
+  State states[K];
+  if constexpr (BC) {
+#pragma unroll 1
+    for (int i = 0; i < K; ++i) {
+      // Pad a partial pair for finish(), but never submit the padding.
+      Word nonce = first + (idx + i < count ? i : 0);
+      memcpy(work.header + 76, &nonce, 4);
+      states[i] = start_bc3(work.header);
+    }
+    finish(states);
+  }
+#pragma unroll 1
+  for (int i = 0; i < K && idx + i < count; ++i) {
+    Word nonce = first + i;
+    memcpy(work.header + 76, &nonce, 4);
+    Byte hash[32];
+    if constexpr (BC)
+      end_bc3(work.header, hash, states[i].h + beta(states[i].l));
+    else
+      sha3_256t(work.header, hash);
+    submit(idx + i, nonce, hash, work, result);
   }
 }
 } // namespace
@@ -98,7 +132,8 @@ API int fm_scan_v2(int id, int algo, const Byte *header, const Byte *target,
   auto status = cudaMemset(d, 0, sizeof(Result));
   if (status == cudaSuccess) {
     if (algo)
-      scan<true><<<(n + 31) / 32, 32>>>(work, n, d);
+      scan<true>
+          <<<(n + 32 * kBc3Group - 1) / (32 * kBc3Group), 32>>>(work, n, d);
     else
       scan<false><<<(n + 127) / 128, 128>>>(work, n, d);
     status = cudaGetLastError();

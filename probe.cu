@@ -26,7 +26,7 @@ int main() {
   cudaEvent_t begin, end;
   check(cudaEventCreate(&begin));
   check(cudaEventCreate(&end));
-  constexpr int count = 43520;
+  constexpr int count = 87040;
   constexpr int sizes[] = {32, 64, 128, 256};
   puts("round,threads,grid,active_blocks_per_sm_limit,occupancy_ceiling_pct,kernel_ms,host_ms,hashes_s,sample_ok");
   // Round -1 warms up; the second launch is the production 32-thread baseline.
@@ -37,7 +37,7 @@ int main() {
       check(cudaMemset(device, 0, sizeof(Result)));
       auto start = std::chrono::steady_clock::now();
       check(cudaEventRecord(begin));
-      scan<true><<<count / threads, threads>>>(work, count, device);
+      scan<true><<<count / (threads * kBc3Group), threads>>>(work, count, device);
       check(cudaGetLastError());
       check(cudaEventRecord(end));
       check(cudaEventSynchronize(end));
@@ -50,7 +50,7 @@ int main() {
       for (int k = 0; k < 32; ++k)
         snprintf(hex + 2 * k, 3, "%02x", unsigned(result.sample[k]));
       bool valid = !strcmp(hex, "3dee43e22a9013835273f41de90f2de4cde152bd38c91cdc22d689ca2d58cab3");
-      printf("%d,%d,%d,%d,%.3f,%.4f,%.4f,%.1f,%d\n", round, threads, count / threads,
+      printf("%d,%d,%d,%d,%.3f,%.4f,%.4f,%.1f,%d\n", round, threads, count / (threads * kBc3Group),
              blocks, 100. * blocks * threads / prop.maxThreadsPerMultiProcessor,
              ms, host, 1000. * count / ms, valid);
       fflush(stdout);

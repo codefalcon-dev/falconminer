@@ -5,7 +5,7 @@
 using Byte = unsigned char;
 using Word = unsigned;
 using Wide = unsigned long long;
-template <int N> struct U {
+template <int N> struct alignas(N >= 4 ? 16 : 8) U {
   Word v[N];
   F bool bit(int i) const { return (v[i / 32] >> (i % 32)) & 1; }
   F bool zero() const {
@@ -31,6 +31,42 @@ template <int N> struct U {
     return b;
   }
   F U add(U b, Word &carry) const {
+    if constexpr (N == 8) {
+      asm("add.cc.u32 %0, %9, %17; \n\t"
+          "addc.cc.u32 %1, %10, %18; \n\t"
+          "addc.cc.u32 %2, %11, %19; \n\t"
+          "addc.cc.u32 %3, %12, %20; \n\t"
+          "addc.cc.u32 %4, %13, %21; \n\t"
+          "addc.cc.u32 %5, %14, %22; \n\t"
+          "addc.cc.u32 %6, %15, %23; \n\t"
+          "addc.cc.u32 %7, %16, %24; \n\t"
+          "addc.u32 %8, 0, 0;"
+          : "=r"(b.v[0]), "=r"(b.v[1]), "=r"(b.v[2]), "=r"(b.v[3]),
+            "=r"(b.v[4]), "=r"(b.v[5]), "=r"(b.v[6]), "=r"(b.v[7]), "=r"(carry)
+          : "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(v[4]), "r"(v[5]),
+            "r"(v[6]), "r"(v[7]), "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]),
+            "r"(b.v[3]), "r"(b.v[4]), "r"(b.v[5]), "r"(b.v[6]), "r"(b.v[7]));
+      return b;
+    }
+    if constexpr (N == 4) {
+      asm("add.cc.u32 %0, %5, %9; \n\t"
+          "addc.cc.u32 %1, %6, %10; \n\t"
+          "addc.cc.u32 %2, %7, %11; \n\t"
+          "addc.cc.u32 %3, %8, %12; \n\t"
+          "addc.u32 %4, 0, 0;"
+          : "=r"(b.v[0]), "=r"(b.v[1]), "=r"(b.v[2]), "=r"(b.v[3]), "=r"(carry)
+          : "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(b.v[0]),
+            "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
+      return b;
+    }
+    if constexpr (N == 2) {
+      asm("add.cc.u32 %0, %3, %5; \n\t"
+          "addc.cc.u32 %1, %4, %6; \n\t"
+          "addc.u32 %2, 0, 0;"
+          : "=r"(b.v[0]), "=r"(b.v[1]), "=r"(carry)
+          : "r"(v[0]), "r"(v[1]), "r"(b.v[0]), "r"(b.v[1]));
+      return b;
+    }
     Wide t = 0;
     for (int i = 0; i < N; i++) {
       t = Wide(v[i]) + b.v[i] + (t >> 32);
@@ -62,45 +98,249 @@ template <int N> struct U {
 using B = U<8>;
 template <int N> F U<N> small(Wide n) { return U<N>{{Word(n), Word(n >> 32)}}; }
 template <int N> F U<N> norm(U<N> a, Wide c) {
+  if (a.v[N - 1] != ~0u && (N > 2 || c <= 0xffffffffULL))
+    return a;
   Word carry;
   auto b = a.add(small<N>(c), carry);
   return carry ? b : a;
 }
 constexpr Wide curve = 0x1000003d1ULL;
+template <int N, Wide C, bool canonical = true>
+F __forceinline__ U<N> reduce_product(const Word *t) {
+  // Fold independent product limbs, then propagate carries in 32-bit chains.
+  U<N> lo, shifted = {};
+  Wide carry = 0;
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    Wide v = Wide(t[N + i]) * Word(C) + t[i];
+    lo.v[i] = Word(v);
+    if (i + 1 < N)
+      shifted.v[i + 1] = v >> 32;
+    else
+      carry = v >> 32;
+  }
+  Word hi;
+  U<N> out = lo.add(shifted, hi);
+  carry += hi;
+  if constexpr (C == curve) {
+    for (int i = 1; i < N; ++i)
+      shifted.v[i] = t[N + i - 1];
+    out = out.add(shifted, hi);
+    carry += Wide(t[2 * N - 1]) + hi;
+  }
+  Wide f = carry * Word(C);
+  U<N> fold = small<N>(f);
+  if constexpr (C == curve) {
+    Wide upper = (f >> 32) + carry;
+    fold.v[1] = Word(upper);
+    fold.v[2] = Word(upper >> 32);
+  }
+  out = out.add(fold, hi);
+  if (hi)
+    return out + small<N>(C);
+  return canonical ? norm(out, C) : out;
+}
 template <int N, Wide C> F __forceinline__ U<N> mul(U<N> a, U<N> b) {
   Word t[2 * N] = {};
+#pragma unroll
   for (int i = 0; i < N; i++) {
-    Wide z = 0;
-    for (int j = 0; j < N; j++) {
-      z = Wide(a.v[i]) * b.v[j] + t[i + j] + (z >> 32);
-      t[i + j] = Word(z);
+    if constexpr (N == 8) {
+      Wide p[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        p[j] = Wide(a.v[i]) * b.v[j] + t[i + j];
+      t[i] = Word(p[0]);
+      asm("add.cc.u32  %0, %8,  %9;  \n\t"
+          "addc.cc.u32 %1, %10, %11; \n\t"
+          "addc.cc.u32 %2, %12, %13; \n\t"
+          "addc.cc.u32 %3, %14, %15; \n\t"
+          "addc.cc.u32 %4, %16, %17; \n\t"
+          "addc.cc.u32 %5, %18, %19; \n\t"
+          "addc.cc.u32 %6, %20, %21; \n\t"
+          "addc.u32    %7, %22, 0;"
+          : "=r"(t[i + 1]), "=r"(t[i + 2]), "=r"(t[i + 3]), "=r"(t[i + 4]),
+            "=r"(t[i + 5]), "=r"(t[i + 6]), "=r"(t[i + 7]), "=r"(t[i + 8])
+          : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+            "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+            "r"(Word(p[3] >> 32)), "r"(Word(p[4])), "r"(Word(p[4] >> 32)),
+            "r"(Word(p[5])), "r"(Word(p[5] >> 32)), "r"(Word(p[6])),
+            "r"(Word(p[6] >> 32)), "r"(Word(p[7])), "r"(Word(p[7] >> 32)));
+    } else {
+      Wide z = 0;
+      for (int j = 0; j < N; j++) {
+        z = Wide(a.v[i]) * b.v[j] + t[i + j] + (z >> 32);
+        t[i + j] = Word(z);
+      }
+      t[i + N] = z >> 32;
     }
-    t[i + N] = z >> 32;
   }
-  U<N> out;
-  Wide z = 0;
-  for (int i = 0; i < N; i++) {
-    z = Wide(t[N + i]) * Word(C) + t[i] + (z >> 32);
-    if (C == curve && i)
-      z += t[N + i - 1];
-    out.v[i] = Word(z);
+  return reduce_product<N, C>(t);
+}
+template <Wide C> F __forceinline__ B square(B a) {
+  Word t[16] = {};
+  {
+    Wide p[7];
+#pragma unroll
+    for (int j = 0; j < 7; ++j)
+      p[j] = Wide(a.v[0]) * a.v[1 + j] + t[1 + j];
+    t[1] = Word(p[0]);
+    asm("add.cc.u32 %0, %7, %8; \n\t"
+        "addc.cc.u32 %1, %9, %10; \n\t"
+        "addc.cc.u32 %2, %11, %12; \n\t"
+        "addc.cc.u32 %3, %13, %14; \n\t"
+        "addc.cc.u32 %4, %15, %16; \n\t"
+        "addc.cc.u32 %5, %17, %18; \n\t"
+        "addc.u32 %6, %19, 0; \n\t"
+        : "=r"(t[2]), "=r"(t[3]), "=r"(t[4]), "=r"(t[5]), "=r"(t[6]),
+          "=r"(t[7]), "=r"(t[8])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+          "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+          "r"(Word(p[3] >> 32)), "r"(Word(p[4])), "r"(Word(p[4] >> 32)),
+          "r"(Word(p[5])), "r"(Word(p[5] >> 32)), "r"(Word(p[6])),
+          "r"(Word(p[6] >> 32)));
   }
-  Wide carry = (z >> 32) + (C == curve ? Wide(t[2 * N - 1]) : 0);
-  while (carry) {
-    Wide f = carry * Word(C);
-    Word hi;
-    out = out.add(small<N>(f), hi);
-    if constexpr (C == curve) {
-      U<N> y = {};
-      y.v[1] = Word(carry);
-      y.v[2] = Word(carry >> 32);
-      Word extra;
-      out = out.add(y, extra);
-      hi += extra;
-    }
-    carry = hi;
+  {
+    Wide p[6];
+#pragma unroll
+    for (int j = 0; j < 6; ++j)
+      p[j] = Wide(a.v[1]) * a.v[2 + j] + t[3 + j];
+    t[3] = Word(p[0]);
+    asm("add.cc.u32 %0, %6, %7; \n\t"
+        "addc.cc.u32 %1, %8, %9; \n\t"
+        "addc.cc.u32 %2, %10, %11; \n\t"
+        "addc.cc.u32 %3, %12, %13; \n\t"
+        "addc.cc.u32 %4, %14, %15; \n\t"
+        "addc.u32 %5, %16, 0; \n\t"
+        : "=r"(t[4]), "=r"(t[5]), "=r"(t[6]), "=r"(t[7]), "=r"(t[8]), "=r"(t[9])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+          "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+          "r"(Word(p[3] >> 32)), "r"(Word(p[4])), "r"(Word(p[4] >> 32)),
+          "r"(Word(p[5])), "r"(Word(p[5] >> 32)));
   }
-  return norm(out, C);
+  {
+    Wide p[5];
+#pragma unroll
+    for (int j = 0; j < 5; ++j)
+      p[j] = Wide(a.v[2]) * a.v[3 + j] + t[5 + j];
+    t[5] = Word(p[0]);
+    asm("add.cc.u32 %0, %5, %6; \n\t"
+        "addc.cc.u32 %1, %7, %8; \n\t"
+        "addc.cc.u32 %2, %9, %10; \n\t"
+        "addc.cc.u32 %3, %11, %12; \n\t"
+        "addc.u32 %4, %13, 0; \n\t"
+        : "=r"(t[6]), "=r"(t[7]), "=r"(t[8]), "=r"(t[9]), "=r"(t[10])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+          "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+          "r"(Word(p[3] >> 32)), "r"(Word(p[4])), "r"(Word(p[4] >> 32)));
+  }
+  {
+    Wide p[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      p[j] = Wide(a.v[3]) * a.v[4 + j] + t[7 + j];
+    t[7] = Word(p[0]);
+    asm("add.cc.u32 %0, %4, %5; \n\t"
+        "addc.cc.u32 %1, %6, %7; \n\t"
+        "addc.cc.u32 %2, %8, %9; \n\t"
+        "addc.u32 %3, %10, 0; \n\t"
+        : "=r"(t[8]), "=r"(t[9]), "=r"(t[10]), "=r"(t[11])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+          "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+          "r"(Word(p[3] >> 32)));
+  }
+  {
+    Wide p[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+      p[j] = Wide(a.v[4]) * a.v[5 + j] + t[9 + j];
+    t[9] = Word(p[0]);
+    asm("add.cc.u32 %0, %3, %4; \n\t"
+        "addc.cc.u32 %1, %5, %6; \n\t"
+        "addc.u32 %2, %7, 0; \n\t"
+        : "=r"(t[10]), "=r"(t[11]), "=r"(t[12])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+          "r"(Word(p[2])), "r"(Word(p[2] >> 32)));
+  }
+  {
+    Wide p[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+      p[j] = Wide(a.v[5]) * a.v[6 + j] + t[11 + j];
+    t[11] = Word(p[0]);
+    asm("add.cc.u32 %0, %2, %3; \n\t"
+        "addc.u32 %1, %4, 0; \n\t"
+        : "=r"(t[12]), "=r"(t[13])
+        : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)));
+  }
+  {
+    Wide p[1];
+#pragma unroll
+    for (int j = 0; j < 1; ++j)
+      p[j] = Wide(a.v[6]) * a.v[7 + j] + t[13 + j];
+    t[13] = Word(p[0]);
+    t[14] = p[0] >> 32;
+  }
+  Word d[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    Wide v = Wide(a.v[i]) * a.v[i];
+    d[2 * i] = Word(v);
+    d[2 * i + 1] = v >> 32;
+  }
+#pragma unroll
+  for (int i = 15; i > 0; --i)
+    t[i] = __funnelshift_l(t[i - 1], t[i], 1);
+  asm("add.cc.u32 %0, %0, %16; \n\t"
+      "addc.cc.u32 %1, %1, %17; \n\t"
+      "addc.cc.u32 %2, %2, %18; \n\t"
+      "addc.cc.u32 %3, %3, %19; \n\t"
+      "addc.cc.u32 %4, %4, %20; \n\t"
+      "addc.cc.u32 %5, %5, %21; \n\t"
+      "addc.cc.u32 %6, %6, %22; \n\t"
+      "addc.cc.u32 %7, %7, %23; \n\t"
+      "addc.cc.u32 %8, %8, %24; \n\t"
+      "addc.cc.u32 %9, %9, %25; \n\t"
+      "addc.cc.u32 %10, %10, %26; \n\t"
+      "addc.cc.u32 %11, %11, %27; \n\t"
+      "addc.cc.u32 %12, %12, %28; \n\t"
+      "addc.cc.u32 %13, %13, %29; \n\t"
+      "addc.cc.u32 %14, %14, %30; \n\t"
+      "addc.u32 %15, %15, %31; \n\t"
+      : "+r"(t[0]), "+r"(t[1]), "+r"(t[2]), "+r"(t[3]), "+r"(t[4]), "+r"(t[5]),
+        "+r"(t[6]), "+r"(t[7]), "+r"(t[8]), "+r"(t[9]), "+r"(t[10]),
+        "+r"(t[11]), "+r"(t[12]), "+r"(t[13]), "+r"(t[14]), "+r"(t[15])
+      : "r"(d[0]), "r"(d[1]), "r"(d[2]), "r"(d[3]), "r"(d[4]), "r"(d[5]),
+        "r"(d[6]), "r"(d[7]), "r"(d[8]), "r"(d[9]), "r"(d[10]), "r"(d[11]),
+        "r"(d[12]), "r"(d[13]), "r"(d[14]), "r"(d[15]));
+  return reduce_product<8, C, false>(t);
+}
+// Fixed public exponents p-2 have a long prefix of one bits.
+// Reuse powers for 2^k - 1 rather than repeatedly multiplying by the input.
+template <Wide C> F __noinline__ B squares(B x, int count) {
+  do {
+    x = square<C>(x);
+  } while (--count);
+  return x;
+}
+template <Wide C> F __noinline__ B inverse(B x) {
+  B two = mul<8, C>(square<C>(x), x);
+  B four = mul<8, C>(squares<C>(two, 2), two);
+  B eight = mul<8, C>(squares<C>(four, 4), four);
+  B x16 = mul<8, C>(squares<C>(eight, 8), eight);
+  B x32 = mul<8, C>(squares<C>(x16, 16), x16);
+  B x64 = mul<8, C>(squares<C>(x32, 32), x32);
+  B x128 = mul<8, C>(squares<C>(x64, 64), x64);
+  B v = mul<8, C>(squares<C>(x128, 64), x64);
+  if constexpr (C != curve)
+    v = mul<8, C>(squares<C>(v, 32), x32);
+  constexpr Wide tail = ~(C + 1);
+#pragma unroll 1
+  for (int i = C == curve ? 63 : 31; i >= 0; --i) {
+    v = square<C>(v);
+    if ((tail >> i) & 1)
+      v = mul<8, C>(v, x);
+  }
+  return norm(v, C);
 }
 template <int N, Wide C> F __noinline__ U<N> power(U<N> a, U<N> e) {
   // Fixed four-bit windows keep all lanes on the same sequence of operations.
@@ -114,7 +354,10 @@ template <int N, Wide C> F __noinline__ U<N> power(U<N> a, U<N> e) {
   for (int pos = N * 8 - 2; pos >= 0; --pos) {
 #pragma unroll 1
     for (int j = 0; j < 4; ++j)
-      x = mul<N, C>(x, x);
+      if constexpr (N == 8)
+        x = square<C>(x);
+      else
+        x = mul<N, C>(x, x);
     x = mul<N, C>(x, table[(e.v[pos / 8] >> (4 * (pos % 8))) & 15]);
   }
   return x;
@@ -125,10 +368,24 @@ F B plusP(B a, B b) {
   return h ? a + small<8>(curve) : norm(a, curve);
 }
 F B sub(B a, B b) {
-  return plusP(a,
-               norm(~b + small<8>(1) + ~small<8>(curve) + small<8>(1), curve));
+  Word borrow;
+  asm("sub.cc.u32  %0, %0, %9;  \n\t"
+      "subc.cc.u32 %1, %1, %10; \n\t"
+      "subc.cc.u32 %2, %2, %11; \n\t"
+      "subc.cc.u32 %3, %3, %12; \n\t"
+      "subc.cc.u32 %4, %4, %13; \n\t"
+      "subc.cc.u32 %5, %5, %14; \n\t"
+      "subc.cc.u32 %6, %6, %15; \n\t"
+      "subc.cc.u32 %7, %7, %16; \n\t"
+      "subc.u32    %8, 0, 0;"
+      : "+r"(a.v[0]), "+r"(a.v[1]), "+r"(a.v[2]), "+r"(a.v[3]), "+r"(a.v[4]),
+        "+r"(a.v[5]), "+r"(a.v[6]), "+r"(a.v[7]), "=r"(borrow)
+      : "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]), "r"(b.v[4]),
+        "r"(b.v[5]), "r"(b.v[6]), "r"(b.v[7]));
+  return borrow ? a + ~small<8>(curve - 1) : a;
 }
-F __noinline__ B times(B a, B b) { return mul<8, curve>(a, b); }
+F __forceinline__ B times(B a, B b) { return mul<8, curve>(a, b); }
+F __noinline__ B sq_point(B a) { return norm(square<curve>(a), curve); }
 F B twice(B a) { return plusP(a, a); }
 struct Point {
   B x, y;
@@ -152,52 +409,84 @@ F __noinline__ Point point_reference(B k, int index) {
       z = small<8>(1);
       continue;
     }
-    B zz = times(z, z), h = sub(times(a, zz), x),
+    B zz = sq_point(z), h = sub(times(a, zz), x),
       r = sub(times(b, times(z, zz)), y);
-    B hh = times(h, h), hhh = times(hh, h), v = times(x, hh);
+    B hh = sq_point(h), hhh = times(hh, h), v = times(x, hh);
     z = times(z, h);
-    x = sub(sub(times(r, r), hhh), twice(v));
+    x = sub(sub(sq_point(r), hhh), twice(v));
     y = sub(times(r, sub(v, x)), times(y, hhh));
   }
   if (z.zero())
     return {points[8], points[9]};
-  B inv = power<8, curve>(z, ~small<8>(curve + 1)), ii = times(inv, inv);
+  B inv = power<8, curve>(z, ~small<8>(curve + 1)), ii = sq_point(inv);
   return {times(x, ii), times(y, times(ii, inv))};
 }
 // Fixed-base window table for the four public BC3 constants. Build once on
 // each device using the original forward operation, outside the scan kernel.
-__device__ Point windows[4][32][255];
+__device__ Point windows[4][16][65535];
 // The last BC3 rounds use the same public base on every scan.
-__device__ B fixed_powers[32][256];
+__device__ B fixed_powers[16][65536];
 F __noinline__ B fixed_power(B e) {
-  B value = fixed_powers[0][e.v[0] & 255];
-  for (int i = 1; i < 32; ++i) {
-    Word digit = (e.v[i / 4] >> (8 * (i % 4))) & 255;
+  B value = fixed_powers[0][e.v[0] & 65535];
+  for (int i = 1; i < 16; ++i) {
+    Word digit = (e.v[i / 2] >> (16 * (i % 2))) & 65535;
     value = mul<8, p256>(value, fixed_powers[i][digit]);
   }
   return value;
 }
 
-__global__ void prepare_windows() {
-  int id = blockIdx.x * blockDim.x + threadIdx.x;
-  if (id < 32 * 256) {
+__device__ U<2> powers64[8][256];
+__device__ U<4> powers128[16][256];
+
+template <int N, Wide C>
+F __noinline__ U<N> small_fixed(U<N> e, const U<N> (*table)[256]) {
+  U<N> p = table[0][e.v[0] & 255];
+#pragma unroll 1
+  for (int i = 1; i < N * 4; ++i)
+    p = mul<N, C>(p, table[i][(e.v[i / 4] >> (8 * (i % 4))) & 255]);
+  return p;
+}
+
+__global__ void prepare_windows(int offset) {
+  int id = offset + blockIdx.x * blockDim.x + threadIdx.x;
+  if (id < 16 * 65536) {
+    int pos = id / 65536;
+    B exponent = {};
+    exponent.v[pos / 2] = Word(id % 65536) << (16 * (pos % 2));
+    fixed_powers[pos][id % 65536] = power<8, p256>(g256, exponent);
+  }
+  if (id < 16 * 256) {
     int pos = id / 256;
     B exponent = {};
     exponent.v[pos / 4] = Word(id % 256) << (8 * (pos % 4));
-    fixed_powers[pos][id % 256] = power<8, p256>(g256, exponent);
+
+    if (pos < 16) {
+      U<4> e;
+      memcpy(&e, &exponent, sizeof(e));
+      powers128[pos][id % 256] = power<4, p128>(g128, e);
+    }
+    if (pos < 8) {
+      U<2> e;
+      memcpy(&e, &exponent, sizeof(e));
+      powers64[pos][id % 256] = power<2, p64>(g64, e);
+    }
   }
-  if (id >= 4 * 32 * 255)
+  if (id >= 4 * 16 * 65535)
     return;
-  int base_id = id / (32 * 255), pos = id / 255 % 32, digit = id % 255 + 1;
+  int base_id = id / (16 * 65535), pos = id / 65535 % 16,
+      digit = id % 65535 + 1;
   B k = {};
-  k.v[pos / 4] = Word(digit) << (8 * (pos % 4));
+  k.v[pos / 2] = Word(digit) << (16 * (pos % 2));
   windows[base_id][pos][digit - 1] = point_reference(k, base_id);
 }
 
-F __noinline__ Point point(B k, int index) {
+struct Projective {
+  B x, y, z;
+};
+F __noinline__ Projective project(B k, int index) {
   B x = {}, y = {}, z = {};
-  for (int pos = 31; pos >= 0; --pos) {
-    Word digit = (k.v[pos / 4] >> (8 * (pos % 4))) & 255;
+  for (int pos = 15; pos >= 0; --pos) {
+    Word digit = (k.v[pos / 2] >> (16 * (pos % 2))) & 65535;
     if (!digit)
       continue;
     const Point &p = windows[index][pos][digit - 1];
@@ -207,20 +496,40 @@ F __noinline__ Point point(B k, int index) {
       z = small<8>(1);
       continue;
     }
-    B zz = times(z, z), h = sub(times(p.x, zz), x);
+    B zz = sq_point(z), h = sub(times(p.x, zz), x);
     // Preserve the reference behavior for exceptional additions.
-    if (h.zero())
-      return point_reference(k, index);
+    if (h.zero()) {
+      Point p = point_reference(k, index);
+      return {p.x, p.y, small<8>(1)};
+    }
     B r = sub(times(p.y, times(z, zz)), y);
-    B hh = times(h, h), hhh = times(hh, h), v = times(x, hh);
+    B hh = sq_point(h), hhh = times(hh, h), v = times(x, hh);
     z = times(z, h);
-    x = sub(sub(times(r, r), hhh), twice(v));
+    x = sub(sub(sq_point(r), hhh), twice(v));
     y = sub(times(r, sub(v, x)), times(y, hhh));
   }
   if (z.zero())
-    return {points[8], points[9]};
-  B inv = power<8, curve>(z, ~small<8>(curve + 1)), ii = times(inv, inv);
-  return {times(x, ii), times(y, times(ii, inv))};
+    return {points[8], points[9], small<8>(1)};
+  return {x, y, z};
+}
+
+F Point affine(Projective p, B inv) {
+  B ii = sq_point(inv);
+  return {times(p.x, ii), times(p.y, times(ii, inv))};
+}
+
+// Normalize the four independent results of one round with one batch inversion.
+F __noinline__ void round_points(B h, B l, B j, B r, Point &A, Point &C,
+                                 Point &E, Point &G) {
+  Projective a = project(h, 0), c = project(l, 1), e = project(j, 2),
+             g = project(r, 3);
+  B ac = times(a.z, c.z), eg = times(e.z, g.z);
+  B inv = inverse<curve>(times(ac, eg));
+  B left = times(inv, eg), right = times(inv, ac);
+  A = affine(a, times(left, c.z));
+  C = affine(c, times(left, a.z));
+  E = affine(e, times(right, g.z));
+  G = affine(g, times(right, e.z));
 }
 template <int N> F U<N> ch(U<N> x, U<N> y, U<N> z) {
   return (x & y) ^ (~x & z);
@@ -266,7 +575,10 @@ F U<8> beta(U<8> x) { return x ^ S0(x) ^ S1(x) ^ s0(x) ^ s1(x) ^ x.r(175); }
 F U<8> mixG(U<8> x, U<8> y) {
   return x ^ beta(y) ^ y.r(58) ^ s1(x).r(73) ^ y.shift(32);
 }
-F __noinline__ B mix(const Byte *data) {
+struct State {
+  B h, l;
+};
+F __noinline__ State mix_head(const Byte *data) {
   U<2> a[8], c[8];
   for (int i = 0; i < 8; i++) {
     Wide v = 0;
@@ -287,7 +599,7 @@ F __noinline__ B mix(const Byte *data) {
     auto d2 = power<2, P64>(c[2] ^ s1(c[3]), E64) + ch(c[4], c[5], c[6]) +
               maj(c[0], c[3], c[7]);
     auto d3 = c[7] + S0(c[6]) + cast<2>(rc[i]);
-    auto d4 = c[4] + S1(c[0]) + d1 + a[t] + power<2, p64>(g64, d3);
+    auto d4 = c[4] + S1(c[0]) + d1 + a[t] + small_fixed<2, p64>(d3, powers64);
     c[7] = c[6];
     c[6] = c[5] + d1 + s0(mul<2, P64>(d1, d3));
     c[5] = c[4] + s1(d2 ^ d3);
@@ -308,7 +620,8 @@ F __noinline__ B mix(const Byte *data) {
            beta(m[(t + 5) % 8]);
     auto u = power<4, P128>(x ^ beta(z), E128) + s0(y ^ w) + ch(y, z, w);
     auto v = power<4, P128>(y ^ beta(w), E128) + s1(x ^ z) + maj(x, y, z);
-    auto r = (~x).r(99) + (~y).r(7) + z + ~w + m[t] + power<4, p128>(g128, z);
+    auto r = (~x).r(99) + (~y).r(7) + z + ~w + m[t] +
+             small_fixed<4, p128>(z, powers128);
     auto s = (~z).r(99) + w.r(7) + y + ~x + cast<4>(rc[i]);
     w = z + u;
     z = y;
@@ -327,19 +640,46 @@ F __noinline__ B mix(const Byte *data) {
     B k = power<8, P256>(h ^ beta(~l), E256) + mixG(h, l);
     B r = mixG(j, k) + power<8, P256>(j, E256) + rc[i];
     B s = mixG(r, beta(l)) + power<8, P256>(k, E256) + n[t] + ch(j, k, r);
-    Point A = point(h, 0), C = point(l, 1), E = point(j, 2), G = point(r, 3);
+    Point A, C, E, G;
+    round_points(h, l, j, r, A, C, E, G);
     l = h + mixG(j, r) + maj(k, r, s) + A.x + C.y + ch(j, A.y, C.x) +
         beta(E.y) + G.x;
     h = beta(k) + mixG(r, s) + S1(mul<8, P256>(j, k)) + maj(C.x, A.y, A.x) +
         S0(E.x) + G.y;
   }
-  for (int i = 0; i < 64; i++) {
-    B j = fixed_power(h) + beta(l);
-    B k = fixed_power(l) + mixG(h, l) + ch(j, l, h);
-    B r =
-        power<8, p256>(k, ~small<8>(p256 + 1)) + beta(h) + beta(l ^ j ^ fc[i]);
-    l = (j ^ h) + maj(j, k, l) + beta(r);
-    h = beta(j) + k;
+  return {h, l};
+}
+
+F __forceinline__ B product(B a, B b) { return mul<8, p256>(a, b); }
+
+// The final rounds use the public prime 2^256 - 36113. Batch inversion
+// preserves zero inputs by substituting one and restoring zero afterwards.
+template <int K> F __noinline__ void finish(State (&states)[K]) {
+  for (int i = 0; i < 64; ++i) {
+    B j[K], k[K], prefix[K];
+    B total = small<8>(1);
+#pragma unroll 1
+    for (int t = 0; t < K; ++t) {
+      B h = states[t].h, l = states[t].l;
+      j[t] = fixed_power(h) + beta(l);
+      k[t] = fixed_power(l) + mixG(h, l) + ch(j[t], l, h);
+      prefix[t] = total;
+      B factor = norm(k[t], p256);
+      if (!factor.zero())
+        total = product(total, factor);
+    }
+    B inv = inverse<p256>(total);
+#pragma unroll 1
+    for (int t = K - 1; t >= 0; --t) {
+      B h = states[t].h, l = states[t].l, factor = norm(k[t], p256);
+      B reciprocal = {};
+      if (!factor.zero()) {
+        reciprocal = product(inv, prefix[t]);
+        inv = product(inv, factor);
+      }
+      B r = reciprocal + beta(h) + beta(l ^ j[t] ^ fc[i]);
+      states[t].l = (j[t] ^ h) + maj(j[t], k[t], l) + beta(r);
+      states[t].h = beta(j[t]) + k[t];
+    }
   }
-  return h + beta(l);
 }
