@@ -166,21 +166,38 @@ F __noinline__ Point point_reference(B k, int index) {
 }
 // Fixed-base window table for the four public BC3 constants. Build once on
 // each device using the original forward operation, outside the scan kernel.
-__device__ Point windows[4][64][15];
+__device__ Point windows[4][32][255];
+// The last BC3 rounds use the same public base on every scan.
+__device__ B fixed_powers[32][256];
+F __noinline__ B fixed_power(B e) {
+  B value = fixed_powers[0][e.v[0] & 255];
+  for (int i = 1; i < 32; ++i) {
+    Word digit = (e.v[i / 4] >> (8 * (i % 4))) & 255;
+    value = mul<8, p256>(value, fixed_powers[i][digit]);
+  }
+  return value;
+}
+
 __global__ void prepare_windows() {
   int id = blockIdx.x * blockDim.x + threadIdx.x;
-  if (id >= 4 * 64 * 15)
+  if (id < 32 * 256) {
+    int pos = id / 256;
+    B exponent = {};
+    exponent.v[pos / 4] = Word(id % 256) << (8 * (pos % 4));
+    fixed_powers[pos][id % 256] = power<8, p256>(g256, exponent);
+  }
+  if (id >= 4 * 32 * 255)
     return;
-  int base_id = id / (64 * 15), pos = id / 15 % 64, digit = id % 15 + 1;
+  int base_id = id / (32 * 255), pos = id / 255 % 32, digit = id % 255 + 1;
   B k = {};
-  k.v[pos / 8] = Word(digit) << (4 * (pos % 8));
+  k.v[pos / 4] = Word(digit) << (8 * (pos % 4));
   windows[base_id][pos][digit - 1] = point_reference(k, base_id);
 }
 
 F __noinline__ Point point(B k, int index) {
   B x = {}, y = {}, z = {};
-  for (int pos = 63; pos >= 0; --pos) {
-    Word digit = (k.v[pos / 8] >> (4 * (pos % 8))) & 15;
+  for (int pos = 31; pos >= 0; --pos) {
+    Word digit = (k.v[pos / 4] >> (8 * (pos % 4))) & 255;
     if (!digit)
       continue;
     const Point &p = windows[index][pos][digit - 1];
@@ -317,8 +334,8 @@ F __noinline__ B mix(const Byte *data) {
         S0(E.x) + G.y;
   }
   for (int i = 0; i < 64; i++) {
-    B j = power<8, p256>(g256, h) + beta(l);
-    B k = power<8, p256>(g256, l) + mixG(h, l) + ch(j, l, h);
+    B j = fixed_power(h) + beta(l);
+    B k = fixed_power(l) + mixG(h, l) + ch(j, l, h);
     B r =
         power<8, p256>(k, ~small<8>(p256 + 1)) + beta(h) + beta(l ^ j ^ fc[i]);
     l = (j ^ h) + maj(j, k, l) + beta(r);

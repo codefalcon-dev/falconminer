@@ -19,7 +19,8 @@ cudaError_t ensure_windows(int id) {
   std::lock_guard<std::mutex> guard(lock);
   if (ready.count(id))
     return cudaSuccess;
-  prepare_windows<<<120, 32>>>();
+  constexpr int entries = 4 * 32 * 255;
+  prepare_windows<<<entries / 32, 32>>>();
   auto status = cudaGetLastError();
   if (status == cudaSuccess)
     status = cudaStreamSynchronize(nullptr);
