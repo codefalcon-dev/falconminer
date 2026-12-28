@@ -67,7 +67,7 @@ template <int N> F U<N> norm(U<N> a, Wide c) {
   return carry ? b : a;
 }
 constexpr Wide curve = 0x1000003d1ULL;
-template <int N, Wide C> F __noinline__ U<N> mul(U<N> a, U<N> b) {
+template <int N, Wide C> F __forceinline__ U<N> mul(U<N> a, U<N> b) {
   Word t[2 * N] = {};
   for (int i = 0; i < N; i++) {
     Wide z = 0;
@@ -103,11 +103,19 @@ template <int N, Wide C> F __noinline__ U<N> mul(U<N> a, U<N> b) {
   return norm(out, C);
 }
 template <int N, Wide C> F __noinline__ U<N> power(U<N> a, U<N> e) {
-  U<N> x = small<N>(1);
-  for (int i = N * 32 - 1; i >= 0; --i) {
-    x = mul<N, C>(x, x);
-    if (e.bit(i))
-      x = mul<N, C>(x, a);
+  // Fixed four-bit windows keep all lanes on the same sequence of operations.
+  U<N> table[16];
+  table[0] = small<N>(1);
+  table[1] = a;
+#pragma unroll 1
+  for (int i = 2; i < 16; ++i)
+    table[i] = mul<N, C>(table[i - 1], a);
+  U<N> x = table[e.v[N - 1] >> 28];
+  for (int pos = N * 8 - 2; pos >= 0; --pos) {
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j)
+      x = mul<N, C>(x, x);
+    x = mul<N, C>(x, table[(e.v[pos / 8] >> (4 * (pos % 8))) & 15]);
   }
   return x;
 }
@@ -120,13 +128,13 @@ F B sub(B a, B b) {
   return plusP(a,
                norm(~b + small<8>(1) + ~small<8>(curve) + small<8>(1), curve));
 }
-F B times(B a, B b) { return mul<8, curve>(a, b); }
+F __noinline__ B times(B a, B b) { return mul<8, curve>(a, b); }
 F B twice(B a) { return plusP(a, a); }
 struct Point {
   B x, y;
 };
 // Forward fixed-point multiplication for the four BC3 round constants.
-F __noinline__ Point point(B k, int index) {
+F __noinline__ Point point_reference(B k, int index) {
   B a = points[2 * index], b = points[2 * index + 1], x = {}, y = {}, z = {};
   for (int i = 255; i >= 0; --i) {
     if (!z.zero()) {
@@ -146,6 +154,47 @@ F __noinline__ Point point(B k, int index) {
     }
     B zz = times(z, z), h = sub(times(a, zz), x),
       r = sub(times(b, times(z, zz)), y);
+    B hh = times(h, h), hhh = times(hh, h), v = times(x, hh);
+    z = times(z, h);
+    x = sub(sub(times(r, r), hhh), twice(v));
+    y = sub(times(r, sub(v, x)), times(y, hhh));
+  }
+  if (z.zero())
+    return {points[8], points[9]};
+  B inv = power<8, curve>(z, ~small<8>(curve + 1)), ii = times(inv, inv);
+  return {times(x, ii), times(y, times(ii, inv))};
+}
+// Fixed-base window table for the four public BC3 constants. Build once on
+// each device using the original forward operation, outside the scan kernel.
+__device__ Point windows[4][64][15];
+__global__ void prepare_windows() {
+  int id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= 4 * 64 * 15)
+    return;
+  int base_id = id / (64 * 15), pos = id / 15 % 64, digit = id % 15 + 1;
+  B k = {};
+  k.v[pos / 8] = Word(digit) << (4 * (pos % 8));
+  windows[base_id][pos][digit - 1] = point_reference(k, base_id);
+}
+
+F __noinline__ Point point(B k, int index) {
+  B x = {}, y = {}, z = {};
+  for (int pos = 63; pos >= 0; --pos) {
+    Word digit = (k.v[pos / 8] >> (4 * (pos % 8))) & 15;
+    if (!digit)
+      continue;
+    const Point &p = windows[index][pos][digit - 1];
+    if (z.zero()) {
+      x = p.x;
+      y = p.y;
+      z = small<8>(1);
+      continue;
+    }
+    B zz = times(z, z), h = sub(times(p.x, zz), x);
+    // Preserve the reference behavior for exceptional additions.
+    if (h.zero())
+      return point_reference(k, index);
+    B r = sub(times(p.y, times(z, zz)), y);
     B hh = times(h, h), hhh = times(hh, h), v = times(x, hh);
     z = times(z, h);
     x = sub(sub(times(r, r), hhh), twice(v));

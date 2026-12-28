@@ -170,6 +170,20 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meter.value, 500)
         self.assertEqual(meter.add(62, 122, 0), 0)
 
+    def test_bc3_reference_batches(self):
+        # SHA-256 of all 64 BC3 proofs in nonce order from the v0.1.5 kernel.
+        vectors = [
+            (bytes(range(76)), 0, "75f15ab911f1728743428e41135f2fa5bf9034cc932c8f3b1f566a63c1036698"),
+            (b"\xff" * 76, 2**32 - 64, "ca27594e4ef772dc6cec14f3f8416f68f61ca6ac2c24c63e2c715dc312b05e64"),
+        ]
+        for header, start, expected in vectors:
+            result = cuda.scan(0, True, header + start.to_bytes(4, "little"), b"\xff" * 32, 64)
+            self.assertEqual(result.count, 64)
+            proofs = dict(zip(result.nonce, map(bytes, result.proofs)))
+            self.assertEqual(sorted(proofs), list(range(start, start + 64)))
+            ordered = b"".join(proofs[n] for n in sorted(proofs))
+            self.assertEqual(hashlib.sha256(ordered).hexdigest(), expected)
+
     def test_network_target_and_proofs(self):
         self.assertEqual(block_target("1d00ffff"), DIFF1)
         self.assertEqual(block_target("1c1c9b34"), 0x1C9B34 << 200)

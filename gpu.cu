@@ -1,6 +1,8 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <mutex>
+#include <set>
 namespace {
 // clang-format off
 #include "sha3.cuh"
@@ -11,6 +13,20 @@ namespace {
 struct Work {
   Byte header[80], target[32];
 };
+cudaError_t ensure_windows(int id) {
+  static std::mutex lock;
+  static std::set<int> ready;
+  std::lock_guard<std::mutex> guard(lock);
+  if (ready.count(id))
+    return cudaSuccess;
+  prepare_windows<<<120, 32>>>();
+  auto status = cudaGetLastError();
+  if (status == cudaSuccess)
+    status = cudaStreamSynchronize(nullptr);
+  if (status == cudaSuccess)
+    ready.insert(id);
+  return status;
+}
 } // namespace
 // Public ABI: internal linkage here can hide fm_scan_v2 on Linux.
 struct Result {
@@ -71,6 +87,8 @@ API int fm_name(int id, char *name) {
 API int fm_scan_v2(int id, int algo, const Byte *header, const Byte *target,
                    Word n, Result *out) {
   CHECK(cudaSetDevice(id));
+  if (algo)
+    CHECK(ensure_windows(id));
   Work work;
   memcpy(work.header, header, 80);
   memcpy(work.target, target, 32);

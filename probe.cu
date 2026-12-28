@@ -15,6 +15,7 @@ int main() {
   cudaDeviceProp prop;
   cudaFuncAttributes attr;
   check(cudaGetDeviceProperties(&prop, 0));
+  check(ensure_windows(0));
   check(cudaFuncGetAttributes(&attr, scan<true>));
   fprintf(stderr, "%s SMs=%d threads_per_SM=%d reg/thread=%d local_bytes/thread=%zu shared=%zu\n",
           prop.name, prop.multiProcessorCount, prop.maxThreadsPerMultiProcessor,
