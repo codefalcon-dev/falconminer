@@ -14,10 +14,10 @@ struct Work {
   Byte header[80], target[32];
 };
 constexpr int kBc3Group = 2;
-cudaError_t ensure_windows(int id) {
+cudaError_t ensure_windows(int id, int &threads) {
   struct Setup {
     std::mutex lock;
-    bool ready = false;
+    int block_size = 0;
   };
   static std::map<int, Setup> devices;
   static std::mutex registry;
@@ -25,8 +25,15 @@ cudaError_t ensure_windows(int id) {
   Setup &setup = devices[id];
   lookup.unlock();
   std::lock_guard<std::mutex> guard(setup.lock);
-  if (setup.ready)
+  if (setup.block_size) {
+    threads = setup.block_size;
     return cudaSuccess;
+  }
+  cudaDeviceProp prop;
+  auto query = cudaGetDeviceProperties(&prop, id);
+  if (query != cudaSuccess)
+    return query;
+  threads = prop.major == 12 && prop.minor == 0 ? 256 : 32;
   constexpr int entries = 4 * 16 * 65535;
   // Bound each setup launch on display GPUs with a watchdog.
   constexpr int chunk = 131072;
@@ -38,7 +45,7 @@ cudaError_t ensure_windows(int id) {
     if (status != cudaSuccess)
       return status;
   }
-  setup.ready = true;
+  setup.block_size = threads;
   return cudaSuccess;
 }
 } // namespace
@@ -66,7 +73,13 @@ F void submit(Word idx, Word nonce, const Byte *hash, const Work &work,
   }
 }
 
-template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
+// On sm_120 allow a full register budget for one 256-thread block.
+// Earlier architectures keep the build's register cap and original grid.
+template <bool BC> __global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+__launch_bounds__(256, 1)
+#endif
+scan(Work work, Word count, Result *result) {
   constexpr int K = BC ? kBc3Group : 1;
   Word idx = (blockIdx.x * blockDim.x + threadIdx.x) * K;
   if (idx >= count)
@@ -74,7 +87,7 @@ template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
   Word first;
   memcpy(&first, work.header + 76, 4);
   first += idx;
-  State states[K];
+  [[maybe_unused]] State states[K];
   if constexpr (BC) {
 #pragma unroll 1
     for (int i = 0; i < K; ++i) {
@@ -122,8 +135,9 @@ API int fm_name(int id, char *name) {
 API int fm_scan_v2(int id, int algo, const Byte *header, const Byte *target,
                    Word n, Result *out) {
   CHECK(cudaSetDevice(id));
+  int threads = 0;
   if (algo)
-    CHECK(ensure_windows(id));
+    CHECK(ensure_windows(id, threads));
   Work work;
   memcpy(work.header, header, 80);
   memcpy(work.target, target, 32);
@@ -131,10 +145,10 @@ API int fm_scan_v2(int id, int algo, const Byte *header, const Byte *target,
   CHECK(cudaMalloc(&d, sizeof(Result)));
   auto status = cudaMemset(d, 0, sizeof(Result));
   if (status == cudaSuccess) {
-    if (algo)
-      scan<true>
-          <<<(n + 32 * kBc3Group - 1) / (32 * kBc3Group), 32>>>(work, n, d);
-    else
+    if (algo) {
+      const Word batch = threads * kBc3Group;
+      scan<true><<<(n + batch - 1) / batch, threads>>>(work, n, d);
+    } else
       scan<false><<<(n + 127) / 128, 128>>>(work, n, d);
     status = cudaGetLastError();
   }

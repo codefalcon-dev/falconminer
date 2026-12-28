@@ -15,7 +15,8 @@ int main() {
   cudaDeviceProp prop;
   cudaFuncAttributes attr;
   check(cudaGetDeviceProperties(&prop, 0));
-  check(ensure_windows(0));
+  int production;
+  check(ensure_windows(0, production));
   check(cudaFuncGetAttributes(&attr, scan<true>));
   fprintf(stderr, "%s SMs=%d threads_per_SM=%d reg/thread=%d local_bytes/thread=%zu shared=%zu\n",
           prop.name, prop.multiProcessorCount, prop.maxThreadsPerMultiProcessor,
@@ -29,10 +30,11 @@ int main() {
   constexpr int count = 87040;
   constexpr int sizes[] = {32, 64, 128, 256};
   puts("round,threads,grid,active_blocks_per_sm_limit,occupancy_ceiling_pct,kernel_ms,host_ms,hashes_s,sample_ok");
-  // Round -1 warms up; the second launch is the production 32-thread baseline.
+  // Rotate the order so the second launch uses the production block size.
+  int offset = production == 256 ? 3 : 0;
   for (int round = -1; round < 5; ++round) {
     for (int j = 0; j < 4; ++j) {
-      int threads = sizes[(j + round + 4) % 4], blocks = 0;
+      int threads = sizes[(j + round + offset + 4) % 4], blocks = 0;
       check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, scan<true>, threads, 0));
       check(cudaMemset(device, 0, sizeof(Result)));
       auto start = std::chrono::steady_clock::now();

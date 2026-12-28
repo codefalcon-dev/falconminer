@@ -190,6 +190,26 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dict(zip(tail.nonce[:n], map(bytes, tail.proofs[:n]))),
                                  {i: proofs[i] for i in range(first, first + n)})
 
+    def test_bc3_partial_block(self):
+        # Cross the 512-candidate sm_120 block boundary with one extra nonce.
+        header = bytes(range(76))
+        start = 2**32 - 513
+        target = ((1 << 252) - 1).to_bytes(32, "little")
+
+        def scan_range(offset, n):
+            msg = header + (start + offset).to_bytes(4, "little")
+            result = cuda.scan(0, True, msg, target, n)
+            self.assertLessEqual(result.count, 64)
+            hits = dict(zip(result.nonce[:result.count], map(bytes, result.proofs[:result.count])))
+            self.assertEqual(len(hits), result.count)
+            return hits
+
+        hits = scan_range(0, 513)
+        self.assertEqual(hits, {**scan_range(0, 257), **scan_range(257, 256)})
+        self.assertTrue(hits)
+        full = cuda.scan(0, True, header + start.to_bytes(4, "little"), b"\xff" * 32, 513)
+        self.assertEqual(full.count, 513)
+
     def test_network_target_and_proofs(self):
         self.assertEqual(block_target("1d00ffff"), DIFF1)
         self.assertEqual(block_target("1c1c9b34"), 0x1C9B34 << 200)
