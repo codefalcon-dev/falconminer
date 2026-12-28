@@ -1,0 +1,205 @@
+import asyncio
+import hashlib
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import cuda
+from miner import DIFF1, Miner, RollingRate, block_target, difficulty, endpoint, prefix
+from version import VERSION
+
+JOB = [
+    "7",
+    bytes(range(32)).hex(),
+    "0102",
+    "abcd",
+    ["cd" * 32],
+    "20000000",
+    "1d00ffff",
+    "65aa34bb",
+    True,
+]
+
+
+class TestMiner(unittest.IsolatedAsyncioTestCase):
+    def test_rolling_rate(self):
+        meter = RollingRate()
+        self.assertEqual(meter.add(0, 1, 100), 100)
+        self.assertEqual(meter.add(1, 1.5, 200), 100)
+        self.assertEqual(meter.add(1.5, 2, 0), 150)
+        for t in range(2, 62):
+            meter.add(t, t + 1, 500)
+        self.assertEqual(meter.value, 500)
+        self.assertEqual(meter.add(62, 122, 0), 0)
+
+    def test_network_target_and_proofs(self):
+        self.assertEqual(block_target("1d00ffff"), DIFF1)
+        self.assertEqual(block_target("1c1c9b34"), 0x1C9B34 << 200)
+        with self.assertRaises(ValueError):
+            block_target("1d80ffff")
+        for bc in (True, False):
+            answer = cuda.scan(0, bc, bytes(80), bytes([255]) * 32, 3)
+            self.assertEqual(answer.count, 3)
+            for index, nonce in enumerate(answer.nonce[:3]):
+                sample = cuda.scan(0, bc, bytes(76) + nonce.to_bytes(4, "little"), bytes(32), 1)
+                self.assertEqual(bytes(answer.proofs[index]), bytes(sample.sample))
+
+    async def test_lifetime_blocks(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "counter.sqlite3"
+            miner = Miner(path)
+            self.assertEqual(miner.blocks, 0)
+            proof = bytes(range(32))
+            self.assertEqual(miner.store.count(proof), 1)
+            self.assertEqual(miner.store.count(proof), 1)
+            self.assertEqual(Miner(path).blocks, 1)
+
+    def test_falconlink(self):
+        # Fixture generated with FalconLink-Gateway 0.14.3 ClassicJob.notify/proof.
+        job = [
+            "4",
+            "03020100070605040b0a09080f0e0d0c13121110171615141b1a19181f1e1d1c",
+            "616263",
+            "78797a",
+            [bytes(range(32)).hex()],
+            "20000000",
+            "1d00ffff",
+            "6553f100",
+            True,
+        ]
+        header = prefix(job, bytes(range(12)).hex()) + bytes.fromhex("01234567")
+        sample = cuda.scan(0, False, header, bytes(32), 1).sample
+        self.assertEqual(
+            bytes(sample).hex(), "ebfd66fb47cb124da94222f247a6b646c7f6bb3777b8457d58c3015bea7e65e6"
+        )
+
+    def test_config(self):
+        self.assertEqual(endpoint("stratum+tls://[::1]:42"), ("::1", 42, True))
+        self.assertEqual(int.from_bytes(difficulty("0.5"), "little"), DIFF1 * 2)
+        for url in ("https://pool.codefalcon.dev", "stratum2+tcp://host:50", "host:0"):
+            with self.assertRaises(ValueError):
+                endpoint(url)
+        miner = Miner()
+        for algo, devices in [("unsupported", "0"), ("bc3hash", "-1"), ("sha3-256t", "0,0")]:
+            with self.assertRaises(ValueError):
+                miner.start(algo, "", "account", "x", devices)
+
+    def test_target(self):
+        header = bytes(range(80))
+        h = header
+        for _ in range(3):
+            h = hashlib.sha3_256(h).digest()
+        lower = (int.from_bytes(h, "little") - 1).to_bytes(32, "little")
+        self.assertEqual(cuda.scan(0, False, header, lower, 1).count, 0)
+        self.assertEqual(cuda.scan(0, False, header, h, 1).count, 1)
+
+    async def exercise(self, bc, blocks=False):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "test.sqlite3"
+        miner = Miner(path)
+        job_params = JOB.copy()
+        if blocks:
+            job_params[6] = "2100ffff"
+        ready = asyncio.get_running_loop().create_future()
+        target = (1 << (246 if bc else 236)) - 1
+        shares = set()
+
+        async def pool(reader, writer):
+            def send(**msg):
+                writer.write((json.dumps(msg) + "\n").encode())
+
+            try:
+                sub = json.loads(await reader.readline())
+                self.assertEqual(sub["method"], "mining.subscribe")
+                self.assertEqual(sub["params"], [f"FalconMiner-v{VERSION}"])
+                send(id=1, result=[[], "01020304", 8])
+                send(method="mining.set_target", params=[f"{target:064x}"])
+                send(method="mining.notify", params=job_params)
+                auth = json.loads(await reader.readline())
+                self.assertEqual(auth["params"], ["wallet.rig", "x"])
+                send(id=2, result=True)
+                while line := await reader.readline():
+                    msg = json.loads(line)
+                    self.assertEqual(msg["method"], "mining.submit")
+                    user, job, extra, clock, nonce = msg["params"]
+                    self.assertEqual((user, job, clock, len(extra)), ("wallet.rig", "7", JOB[7], 16))
+                    self.assertNotIn((extra, nonce), shares)
+                    shares.add((extra, nonce))
+                    if not bc:
+                        data = prefix(job_params, "01020304" + extra) + bytes.fromhex(nonce)[::-1]
+                        for _ in range(3):
+                            data = hashlib.sha3_256(data).digest()
+                        self.assertLessEqual(
+                            int.from_bytes(data, "little"), max(target, block_target(job_params[6]))
+                        )
+                    send(id=msg["id"], result=len(shares) != 1)
+                    if len(shares) >= 2 and not ready.done():
+                        ready.set_result(True)
+                        if blocks:
+                            await reader.read()
+                            break
+            except (AssertionError, OSError, ValueError, LookupError, TypeError) as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(pool, "127.0.0.1", 0) as server:
+            addr = "127.0.0.1:" + str(server.sockets[0].getsockname()[1])
+            miner.start(
+                "bc3hash" if bc else "sha3-256t", addr, "wallet.rig", "x", "0" if bc or blocks else "all"
+            )
+            try:
+                await asyncio.wait_for(ready, 15)
+                for _ in range(150):
+                    if miner.accepted and all(miner.rates[i] for i in miner.selected):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(miner.accepted)
+                self.assertEqual(miner.rejected, 1)
+                self.assertTrue(all(miner.rates[i] for i in miner.selected))
+            finally:
+                await miner.stop()
+            self.assertFalse(miner.snapshot()["running"])
+            self.assertEqual(Miner(path).blocks, 1 if blocks else 0)
+
+    async def test_rejected_block_not_counted(self):
+        await self.exercise(False, blocks=True)
+
+    async def test_disconnect_during_submit(self):
+        async def pool(reader, writer):
+            await reader.readline()
+            for message in (
+                {"id": 1, "result": [[], "01020304", 8]},
+                {"method": "mining.set_target", "params": ["ff" * 32]},
+                {"method": "mining.notify", "params": JOB},
+                {"id": 2, "result": True},
+            ):
+                writer.write((json.dumps(message) + "\n").encode())
+            await reader.readline()
+            await reader.readline()
+            writer.close()
+
+        async with await asyncio.start_server(pool, "127.0.0.1", 0) as server:
+            miner = Miner()
+            miner.start(
+                "bc3hash", f"127.0.0.1:{server.sockets[0].getsockname()[1]}", "wallet.rig", "x", "0"
+            )
+            try:
+                for _ in range(150):
+                    if miner.state == "Reconnecting":
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(miner.state, "Reconnecting")
+                self.assertTrue(any("unanswered" in entry for entry in miner.events))
+                self.assertEqual(miner.accepted + miner.rejected, 0)
+            finally:
+                await miner.stop()
+
+    async def test_fjar_all(self):
+        await self.exercise(False)
+
+    async def test_bc3_one(self):
+        await self.exercise(True)

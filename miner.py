@@ -1,0 +1,415 @@
+"""FalconMiner Stratum V1 session and CUDA scheduler."""
+
+import asyncio
+import json
+import os
+import secrets
+import sqlite3
+import ssl
+import sys
+import time
+from collections import deque
+from contextlib import closing
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import cuda
+from version import NAME, VERSION
+
+POOLS = {
+    "sha3-256t": "stratum+tcp://stratum.codefalcon.dev:8758",
+    "bc3hash": "stratum+tcp://stratum.codefalcon.dev:8757",
+}
+GATEWAY = "stratum+tcp://127.0.0.1:3333"
+DIFF1 = 65535 << 208
+MAX = (1 << 256) - 1
+
+
+def block_target(bits):
+    """Decode the network target in a Stratum job, independently of share difficulty."""
+    compact = int(bits, 16)
+    exponent, mantissa = compact >> 24, compact & 0x007FFFFF
+    if len(bits) != 8 or compact & 0x00800000 or not 1 <= exponent <= 34:
+        raise ValueError("Invalid block target")
+    value = (mantissa << (8 * exponent)) >> 24
+    if not 0 < value <= MAX:
+        raise ValueError("Invalid block target")
+    return value
+
+
+class BlockStore:
+    """Store only unique accepted proof digests; no addresses or pool credentials."""
+
+    def __init__(self, path=None):
+        if path is None:
+            if sys.platform == "win32":
+                base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            else:
+                base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+            path = base / "FalconMiner" / "blocks.sqlite3"
+        self.path = path
+
+    def count(self, proof=None):
+        if proof is None and not self.path.exists():
+            return 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS blocks (proof BLOB PRIMARY KEY)")
+            if proof is not None:
+                db.execute("INSERT OR IGNORE INTO blocks VALUES (?)", (proof,))
+            return db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+
+
+class RollingRate:
+    """Time-weighted rate over up to 60 s; trim the oldest partial interval."""
+
+    def __init__(self):
+        self.samples = deque()
+        self.total = 0
+        self.last = None
+        self.value = 0.0
+
+    def add(self, start, end, n):
+        if not self.samples:
+            self.samples.append((start, self.total))
+        self.total += n
+        if self.last is not None and end - self.last < 1:
+            return self.value
+        self.last = end
+        self.samples.append((end, self.total))
+        cutoff = end - 60
+        while len(self.samples) > 1 and self.samples[1][0] <= cutoff:
+            self.samples.popleft()
+        t, count = self.samples[0]
+        if t < cutoff:
+            following, cumulative = self.samples[1]
+            count += (cumulative - count) * (cutoff - t) / (following - t)
+            t = cutoff
+        self.value = (self.total - count) / max(1e-6, end - t)
+        return self.value
+
+
+def endpoint(url):
+    p = urlsplit(url if "://" in url else "stratum+tcp://" + url)
+    if (
+        not p.hostname
+        or not p.port
+        or p.username is not None
+        or p.path not in ("", "/")
+        or p.query
+        or p.fragment
+        or p.scheme not in ("stratum+tcp", "stratum+ssl", "stratum+tls")
+    ):
+        raise ValueError("Use stratum+tcp://host:port or stratum+ssl://host:port")
+    return p.hostname, p.port, p.scheme != "stratum+tcp"
+
+
+def difficulty(value):
+    d = Decimal(str(value))
+    if not d.is_finite() or not Decimal("1e-90") <= d <= Decimal("1e80"):
+        raise ValueError("Invalid difficulty")
+    a, b = d.as_integer_ratio()
+    return min(MAX, DIFF1 * b // a).to_bytes(32, "little")
+
+
+def digest(data):
+    return sha256(sha256(data).digest()).digest()
+
+
+def prefix(job, extra):
+    _, prev, first, last, branches, version, bits, clock, *_ = job
+    root = digest(bytes.fromhex(first + extra + last))
+    for branch in branches:
+        root = digest(root + bytes.fromhex(branch))
+    previous = b"".join(bytes.fromhex(prev[i : i + 8])[::-1] for i in range(0, 64, 8))
+    data = bytes.fromhex(version)[::-1] + previous + root + bytes.fromhex(bits + clock)[::-1]
+    if len(data) != 76 or len(prev) != 64 or any(len(v) != 8 for v in (version, bits, clock)):
+        raise ValueError("Invalid mining.notify")
+    return data
+
+
+class Miner:
+    def __init__(self, block_path=None):
+        self.names = cuda.devices()
+        self.task = None
+        self.events = deque(maxlen=40)
+        self.store = BlockStore(block_path)
+        try:
+            self.blocks = self.store.count()
+        except (OSError, sqlite3.Error):
+            self.blocks = None
+            self.log("Lifetime block counter unavailable")
+        self.history = deque(maxlen=120)
+        self.reset()
+        self.state = "Ready"
+
+    def reset(self):
+        self.history.clear()
+        self.meters = [RollingRate() for _ in self.names]
+        self.rates = [0.0] * len(self.names)
+        self.selected = []
+        self.accepted = self.rejected = self.latency = 0
+        self.url = self.algo = ""
+        self.started = None
+
+    def log(self, message):
+        entry = time.strftime("%H:%M:%S  ") + message
+        self.events.appendleft(entry)
+        print(entry, flush=True)
+
+    def update_rates(self):
+        # Include downtime in the rolling average; do not jump to zero on a retry.
+        now = time.monotonic()
+        for device in self.selected:
+            meter = self.meters[device]
+            if meter.last is not None and now - meter.last >= 2:
+                self.rates[device] = meter.add(now, now, 0)
+
+    def snapshot(self):
+        return {
+            "names": self.names,
+            "rates": list(self.rates),
+            "selected": self.selected,
+            "blocks": self.blocks,
+            "accepted": self.accepted,
+            "rejected": self.rejected,
+            "latency": self.latency,
+            "state": self.state,
+            "running": bool(self.task and not self.task.done()),
+            "url": self.url,
+            "algo": self.algo,
+            "events": list(self.events),
+            "version": VERSION,
+            "uptime": int(time.monotonic() - self.started) if self.started else 0,
+            "history": list(self.history),
+            "pools": POOLS,
+            "gateway": GATEWAY,
+        }
+
+    def start(self, algo, url, user, password, devices):
+        if self.task and not self.task.done():
+            raise ValueError("Stop the current session first")
+        algo = algo.lower()
+        if algo not in POOLS or not user.strip():
+            raise ValueError("Select a supported algorithm and enter a wallet or username")
+        if devices == "all":
+            ids = list(range(len(self.names)))
+        else:
+            ids = [int(i) for i in devices.split(",")]
+        if len(set(ids)) != len(ids) or any(i not in range(len(self.names)) for i in ids):
+            raise ValueError("Invalid GPU selection")
+        address = endpoint(url or POOLS[algo])
+        self.reset()
+        self.algo, self.url, self.selected = algo, url or POOLS[algo], ids
+        self.started = time.monotonic()
+        self.state = "Connecting"
+        self.task = asyncio.create_task(self.run(address, user.strip(), password))
+
+    async def stop(self):
+        if self.task and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        self.state = "Stopped"
+        self.rates = [0.0] * len(self.names)
+        self.started = None
+
+    async def run(self, address, user, password):
+        host, port, secure = address
+        delay = 1
+        while True:
+            self.state = "Connecting"
+            self.log(f"{self.algo} / {host}:{port} / GPU {self.selected}")
+            try:
+                ctx = ssl.create_default_context() if secure else None
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port, ssl=ctx, limit=2**20), 12
+                )
+                connected = time.monotonic()
+                try:
+                    await self.session(reader, writer, user, password)
+                finally:
+                    writer.close()
+            except (RuntimeError, PermissionError) as exc:
+                self.state = "Error"
+                self.rates = [0.0] * len(self.names)
+                self.log(str(exc))
+                self.started = None
+                return
+            except (
+                OSError,
+                asyncio.TimeoutError,
+                ValueError,
+                TypeError,
+                LookupError,
+                ArithmeticError,
+            ) as exc:
+                if self.state == "Mining" and time.monotonic() - connected >= 60:
+                    delay = 1
+                self.state = "Reconnecting"
+                self.log(f"{exc or type(exc).__name__} / retry in {delay}s")
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
+
+    async def session(self, reader, writer, user, password):
+        job = None
+        generation = 0
+        subscribed = authorized = False
+        target = difficulty(1)
+        pending = {}
+        serial = 2
+        seen = deque(maxlen=128)
+        ready = asyncio.Event()
+        last = time.monotonic()
+
+        def send(i, method, params):
+            writer.write(
+                (json.dumps({"id": i, "method": "mining." + method, "params": params}) + "\n").encode()
+            )
+
+        def assign(params, force=False):
+            nonlocal job, generation
+            if force or params[8]:
+                generation += 1
+            # One nonce allocator shared by all cards on the event loop.
+            network = block_target(params[6])
+            effective = max(network, int.from_bytes(target, "little")).to_bytes(32, "little")
+            job = {
+                "params": params,
+                "target": effective,
+                "network": network,
+                "pos": 0,
+                "extra": secrets.randbits(size * 8),
+            }
+            job["generation"] = generation
+            if authorized:
+                ready.set()
+
+        async def receive():
+            nonlocal subscribed, authorized, target, ex1, size, last
+            while True:
+                line = await asyncio.wait_for(reader.readline(), 180 if authorized else 20)
+                if not line:
+                    if pending:
+                        raise ConnectionError(f"Pool closed after submit ({len(pending)} unanswered)")
+                    raise ConnectionError("Pool disconnected")
+                msg = json.loads(line, parse_float=Decimal)
+                if not isinstance(msg, dict):
+                    raise TypeError("Invalid Stratum message")
+                method, args = msg.get("method"), msg.get("params", [])
+                i, result = msg.get("id"), msg.get("result")
+                now = time.monotonic()
+                if method in ("client.get_version", "mining.ping"):
+                    reply = NAME if method == "client.get_version" else "pong"
+                    writer.write((json.dumps({"id": i, "result": reply, "error": None}) + "\n").encode())
+                elif method == "mining.set_difficulty":
+                    target = difficulty(args[0])
+                    self.log(f"Share difficulty {args[0]}")
+                elif method == "mining.set_target":
+                    target = int(args[0], 16).to_bytes(32, "little")
+                elif method == "mining.notify":
+                    if not subscribed:
+                        raise ValueError("Job before subscription")
+                    key = json.dumps(args[:8])
+                    if key not in seen:
+                        seen.append(key)
+                        assign(args)
+                elif method == "mining.set_extranonce" or i == 1:
+                    if i == 1 and not result:
+                        raise ConnectionError("Subscription refused")
+                    ex1, size = args[:2] if method else result[1:3]
+                    if not 0 <= size <= 32:
+                        raise ValueError("Invalid extranonce size")
+                    bytes.fromhex(ex1)
+                    if not subscribed:
+                        subscribed = True
+                        self.latency = round((now - last) * 1000)
+                        last = now
+                        send(2, "authorize", [user, password])
+                    elif job:
+                        assign(job["params"], force=True)
+                elif i == 2:
+                    if result is not True:
+                        raise PermissionError("Authorization refused. Check username and password.")
+                    authorized = True
+                    self.state = "Waiting for job"
+                    self.log("Authorized")
+                    if job:
+                        ready.set()
+                elif i in pending:
+                    sent, candidate = pending.pop(i)
+                    self.latency = round((now - sent) * 1000)
+                    ok = result is True and not msg.get("error")
+                    self.accepted += int(ok)
+                    self.rejected += int(not ok)
+                    self.log(("Accepted" if ok else "Rejected") + f" / {self.latency} ms")
+                    if ok and candidate is not None:
+                        try:
+                            self.blocks = self.store.count(candidate)
+                            self.log(f"Block found / lifetime {self.blocks}")
+                        except (OSError, sqlite3.Error):
+                            self.log("Block found / could not save lifetime count")
+                elif method == "client.reconnect":
+                    raise ConnectionError("Pool requested reconnect")
+
+        async def worker(device):
+            nonlocal serial
+            bc = self.algo == "bc3hash"
+            batch = 2048 if bc else 1 << 22
+            retry = []
+            while True:
+                await ready.wait()
+                current = job
+                params = current["params"]
+                if retry and retry[-1][0] is not current:
+                    retry.clear()
+                if retry:
+                    _, extra, pos, n = retry.pop()
+                else:
+                    pos = current["pos"]
+                    if pos == 1 << 32:
+                        current["extra"] = (current["extra"] + 1) % (1 << (8 * size))
+                        pos = 0
+                        current["rounds"] = current.get("rounds", 0) + 1
+                        if current["rounds"] >= 1 << (8 * size):
+                            ready.clear()
+                            continue
+                    # Keep the expected result count well below the 64-slot buffer.
+                    limit = (16 << 256) // (1 + int.from_bytes(current["target"], "little"))
+                    n = min(batch, limit, (1 << 32) - pos)
+                    current["pos"] = pos + n
+                    extra = current["extra"].to_bytes(size, "big").hex()
+                header = prefix(params, ex1 + extra) + pos.to_bytes(4, "little")
+                self.state = "Mining"
+                start = time.monotonic()
+                answer = await asyncio.to_thread(cuda.scan, device, bc, header, current["target"], n)
+                self.rates[device] = self.meters[device].add(start, time.monotonic(), n)
+                if current["generation"] != generation:
+                    continue
+                if answer.count > 64:
+                    # Re-scan both halves before sending any share from this range.
+                    half = n // 2
+                    retry.extend([(current, extra, pos + half, n - half), (current, extra, pos, half)])
+                    continue
+                for index, nonce in enumerate(answer.nonce[: answer.count]):
+                    if len(pending) >= 256:
+                        raise ConnectionError("Too many unanswered shares")
+                    serial += 1
+                    proof = bytes(answer.proofs[index])
+                    candidate = proof if int.from_bytes(proof, "little") <= current["network"] else None
+                    pending[serial] = time.monotonic(), candidate
+                    send(serial, "submit", [user, params[0], extra, params[7], f"{nonce:08x}"])
+                await writer.drain()
+
+        ex1, size = "", 0
+        send(1, "subscribe", [NAME])
+        tasks = [asyncio.create_task(receive())] + [
+            asyncio.create_task(worker(i)) for i in self.selected
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
