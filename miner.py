@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import sys
 import time
+from statistics import median
 from collections import deque
 from contextlib import closing
 from decimal import Decimal
@@ -130,6 +131,71 @@ def prefix(job, extra):
     return data
 
 
+class BatchTuner:
+    """Time live scans independently per GPU, without reserving extra nonces."""
+
+    def __init__(self, bc):
+        self.sizes = (
+            2048, 4096, 5440, 8192, 10880, 16384, 21760, 32768, 43520, 65536
+        ) if bc else (
+            1 << 20, 1 << 21, 1 << 22, 1 << 23, 1 << 24, 1 << 25, 1 << 26
+        )
+        self.restart()
+
+    def restart(self):
+        self.batch = self.sizes[0]
+        self.best = None
+        self.locked = False
+        self.warmup = 2
+        self.samples = []
+        self.slow_since = None
+        self.ceiling = None
+
+    def choose(self, limit):
+        # Reopen the search after a change in pool difficulty unlocks larger grids.
+        ceiling = next((n for n in reversed(self.sizes) if n <= limit), 0)
+        if self.ceiling != ceiling:
+            if self.batch > limit or (self.locked and self.batch == self.ceiling):
+                self.restart()
+            self.ceiling = ceiling
+        return min(self.batch, limit)
+
+    def observe(self, n, elapsed, now, limit):
+        if n != self.batch or elapsed <= 0:
+            return
+        if self.warmup:
+            self.warmup -= 1
+            return
+        self.samples.append(elapsed)
+        if len(self.samples) < 5 or sum(self.samples) < 0.15:
+            return
+        duration = median(self.samples)
+        self.samples.clear()
+        rate = n / duration
+        if self.locked:
+            if rate >= self.best[0] * 0.85:
+                self.slow_since = None
+            elif self.slow_since is None:
+                self.slow_since = now
+            elif now - self.slow_since >= 30:
+                self.restart()
+                return "retuning after sustained slowdown"
+            return
+
+        # Prefer shorter work when speeds are within measurement noise.
+        if self.best is None or (duration <= 0.5 and rate > self.best[0] * 1.02):
+            self.best = rate, n
+        report = f"batch {n}: {rate:,.0f} H/s, {duration * 1000:.1f} ms"
+        index = self.sizes.index(n) + 1
+        if duration < 0.5 and index < len(self.sizes) and self.sizes[index] <= limit:
+            self.batch = self.sizes[index]
+        else:
+            self.locked = True
+            self.batch = self.best[1]
+            report += f" / selected {self.batch}"
+        return report
+
+
 class Miner:
     def __init__(self, block_path=None):
         self.names = cuda.devices()
@@ -150,6 +216,8 @@ class Miner:
         self.meters = [RollingRate() for _ in self.names]
         self.rates = [0.0] * len(self.names)
         self.selected = []
+        self.tuners = {}
+        self.batch_shares = {}
         self.accepted = self.rejected = self.latency = 0
         self.url = self.algo = ""
         self.started = None
@@ -203,6 +271,7 @@ class Miner:
         address = endpoint(url or POOLS[algo])
         self.reset()
         self.algo, self.url, self.selected = algo, url or POOLS[algo], ids
+        self.tuners = {i: BatchTuner(algo == "bc3hash") for i in ids}
         self.started = time.monotonic()
         self.state = "Connecting"
         self.task = asyncio.create_task(self.run(address, user.strip(), password))
@@ -338,12 +407,15 @@ class Miner:
                     if job:
                         ready.set()
                 elif i in pending:
-                    sent, candidate = pending.pop(i)
+                    sent, candidate, gpu, batch = pending.pop(i)
                     self.latency = round((now - sent) * 1000)
                     ok = result is True and not msg.get("error")
                     self.accepted += int(ok)
                     self.rejected += int(not ok)
-                    self.log(("Accepted" if ok else "Rejected") + f" / {self.latency} ms")
+                    counts = self.batch_shares.setdefault((gpu, batch), [0, 0])
+                    counts[0 if ok else 1] += 1
+                    self.log(("Accepted" if ok else "Rejected") + f" / {self.latency} ms"
+                             f" / GPU {gpu} batch {batch}: {counts[0]} accepted, {counts[1]} rejected")
                     if ok and candidate is not None:
                         try:
                             self.blocks = self.store.count(candidate)
@@ -356,7 +428,7 @@ class Miner:
         async def worker(device):
             nonlocal serial
             bc = self.algo == "bc3hash"
-            batch = 2048 if bc else 1 << 22
+            tuner = self.tuners[device]
             retry = []
             while True:
                 await ready.wait()
@@ -364,7 +436,8 @@ class Miner:
                 params = current["params"]
                 if retry and retry[-1][0] is not current:
                     retry.clear()
-                if retry:
+                rescan = bool(retry)
+                if rescan:
                     _, extra, pos, n = retry.pop()
                 else:
                     pos = current["pos"]
@@ -377,14 +450,21 @@ class Miner:
                             continue
                     # Keep the expected result count well below the 64-slot buffer.
                     limit = (16 << 256) // (1 + int.from_bytes(current["target"], "little"))
-                    n = min(batch, limit, (1 << 32) - pos)
+                    n = min(tuner.choose(limit), (1 << 32) - pos)
                     current["pos"] = pos + n
                     extra = current["extra"].to_bytes(size, "big").hex()
                 header = prefix(params, ex1 + extra) + pos.to_bytes(4, "little")
                 self.state = "Mining"
                 start = time.monotonic()
+                tick = time.perf_counter()
                 answer = await asyncio.to_thread(cuda.scan, device, bc, header, current["target"], n)
-                self.rates[device] = self.meters[device].add(start, time.monotonic(), n)
+                elapsed = time.perf_counter() - tick
+                end = time.monotonic()
+                self.rates[device] = self.meters[device].add(start, end, n)
+                if not rescan and answer.count <= 64:
+                    report = tuner.observe(n, elapsed, end, limit)
+                    if report:
+                        self.log(f"GPU {device} auto / {report}")
                 if current["generation"] != generation:
                     continue
                 if answer.count > 64:
@@ -398,7 +478,7 @@ class Miner:
                     serial += 1
                     proof = bytes(answer.proofs[index])
                     candidate = proof if int.from_bytes(proof, "little") <= current["network"] else None
-                    pending[serial] = time.monotonic(), candidate
+                    pending[serial] = time.monotonic(), candidate, device, n
                     send(serial, "submit", [user, params[0], extra, params[7], f"{nonce:08x}"])
                 await writer.drain()
 

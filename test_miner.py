@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cuda
-from miner import DIFF1, Miner, RollingRate, block_target, difficulty, endpoint, prefix
+from miner import BatchTuner, DIFF1, Miner, RollingRate, block_target, difficulty, endpoint, prefix
 from version import VERSION
 
 JOB = [
@@ -20,6 +20,42 @@ JOB = [
     "65aa34bb",
     True,
 ]
+
+
+class TestTuner(unittest.TestCase):
+    def test_select_and_retune(self):
+        for bc in (False, True):
+            tuner = BatchTuner(bc)
+            first, second, third = tuner.sizes[:3]
+            for _ in range(10):
+                tuner.observe(first - 1, 0.001, 0, first)
+            self.assertEqual(tuner.warmup, 2)
+            for n, duration in [(first, 0.1), (second, 0.15), (third, 0.35)]:
+                while tuner.batch == n and not tuner.locked:
+                    tuner.observe(n, duration, 1, third)
+            self.assertTrue(tuner.locked)
+            self.assertEqual(tuner.batch, second)
+            for now in [2, 31, 33]:
+                for _ in range(5):
+                    tuner.observe(second, 0.3, now, third)
+            self.assertFalse(tuner.locked)
+            self.assertEqual(tuner.batch, first)
+
+    def test_latency_guard(self):
+        tuner = BatchTuner(True)
+        for duration in [0.4] * 7 + [0.55] * 5:
+            tuner.observe(tuner.batch, duration, 1, 1 << 26)
+        self.assertTrue(tuner.locked)
+        self.assertEqual(tuner.batch, 2048)
+
+    def test_pool_limit(self):
+        tuner = BatchTuner(True)
+        self.assertEqual(tuner.choose(16), 16)
+        for _ in range(7):
+            tuner.observe(tuner.choose(2048), 0.1, 1, 2048)
+        self.assertTrue(tuner.locked)
+        tuner.choose(8192)
+        self.assertFalse(tuner.locked)
 
 
 class TestMiner(unittest.IsolatedAsyncioTestCase):
@@ -159,6 +195,8 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.02)
                 self.assertTrue(miner.accepted)
                 self.assertEqual(miner.rejected, 1)
+                self.assertEqual(sum(a for a, _ in miner.batch_shares.values()), miner.accepted)
+                self.assertEqual(sum(r for _, r in miner.batch_shares.values()), miner.rejected)
                 self.assertTrue(all(miner.rates[i] for i in miner.selected))
             finally:
                 await miner.stop()

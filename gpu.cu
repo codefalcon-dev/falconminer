@@ -11,11 +11,14 @@ namespace {
 struct Work {
   Byte header[80], target[32];
 };
+} // namespace
+// Public ABI: internal linkage here can hide fm_scan_v2 on Linux.
 struct Result {
   Word count, nonce[64];
   Byte sample[32];
   Byte proofs[64][32];
 };
+namespace {
 template <bool BC> __global__ void scan(Work work, Word count, Result *result) {
   Word idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= count)
