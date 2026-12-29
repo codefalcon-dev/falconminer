@@ -21,7 +21,7 @@ FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 ASSETS = Path(__file__).with_name("static")
 DIRECT, LINK, CUSTOM = "CodeFalcon Pool", "FalconLink-Gateway", "Custom Stratum"
-ALGOS = {"SHA3-256T  /  FJAR": "sha3-256t", "BC3Hash  /  BC3": "bc3hash"}
+ALGOS = {"FJAR": "sha3-256t", "BC3": "bc3hash"}
 
 
 class Profiles:
@@ -269,7 +269,7 @@ class Desktop:
         parent.rowconfigure(12, weight=1)
         label(parent, "Mining settings", 19, WHITE, True).grid(row=0, sticky="w")
 
-        def field(row, title, value, options=None, secret=False, editable=False):
+        def field(row, title, value, options=None, editable=False):
             label(parent, title, 12, MUTED, True).grid(row=row, sticky="w", pady=(8, 3))
             var = tk.StringVar(master=self.root, value=value)
             if options is not None:
@@ -299,20 +299,37 @@ class Desktop:
                     highlightthickness=1,
                     highlightbackground=LINE,
                     highlightcolor=CYAN,
-                    show="*" if secret else "",
                 )
             widget.grid(row=row + 1, sticky="ew", ipady=0 if options is not None else 6)
             self.controls.append(widget)
-            return var
+            return var, widget
 
-        self.algo = field(
-            1, "Algorithm", next(k for k, v in ALGOS.items() if v == self.current_algo), list(ALGOS)
-        )
+        label(parent, "Algorithm", 12, MUTED, True).grid(row=1, sticky="w", pady=(8, 3))
+        selector = tk.Frame(parent, bg=PANEL)
+        selector.grid(row=2, sticky="ew")
+        self.algo_buttons = {}
+        for col, (ticker, algo) in enumerate(ALGOS.items()):
+            selector.columnconfigure(col, weight=1, uniform="coins")
+            choice = button(selector, ticker, lambda value=algo: self.select_algo(value))
+            path = ASSETS / f"{ticker.lower()}.png"
+            try:
+                from PIL import Image, ImageTk
+            except ImportError:
+                icon = tk.PhotoImage(master=self.root, file=str(path))
+                choice.icon = icon.subsample(max(1, round(icon.width() / 24)))
+            else:
+                with Image.open(path) as icon:
+                    icon.thumbnail((24, 24), Image.LANCZOS)
+                    choice.icon = ImageTk.PhotoImage(icon, master=self.root)
+            choice.configure(image=choice.icon, compound="left", padx=8, pady=5)
+            choice.grid(row=0, column=col, sticky="ew", padx=(0, 4) if not col else (4, 0))
+            self.algo_buttons[ticker] = choice
+            self.controls.append(choice)
+
         mode = LINK if args.falconlink else CUSTOM if args.url else DIRECT
-        self.mode = field(3, "Connection", mode, [DIRECT, LINK, CUSTOM])
-        self.url = field(5, "Stratum URL", "")
-        self.user = field(7, "Wallet.worker or username", "", [], editable=True)
-        self.wallet = self.controls[3]
+        self.mode, self.connection = field(3, "Connection", mode, [DIRECT, LINK, CUSTOM])
+        self.url, self.url_entry = field(5, "Stratum URL", "")
+        self.user, self.wallet = field(7, "Wallet.worker or username", "", [], editable=True)
         self.wallet.bind("<Return>", lambda _: self.save_profile(show=True))
         tools = tk.Frame(parent, bg=PANEL)
         tools.grid(row=7, sticky="e", pady=(4, 1))
@@ -321,7 +338,7 @@ class Desktop:
         for tool in (self.save_button, self.forget_button):
             tool.configure(font=(FONT, -12, "bold"), padx=9, pady=1)
             tool.pack(side="left", padx=(5, 0))
-        self.password = field(9, "Pool password", args.password, secret=True)
+        self.password, self.password_entry = field(9, "Pool password", args.password)
         self.hint = label(parent, "", 12, MUTED, wraplength=335, justify="left")
         self.hint.grid(row=11, sticky="ew", pady=(7, 0))
         self.action = button(parent, "Start mining", self.toggle, True)
@@ -350,7 +367,7 @@ class Desktop:
         if saved and not any(var.get() for _, var in self.checks):
             self.hint.configure(text="Saved GPUs unavailable. Select a graphics card.", fg=AMBER)
 
-    def save_profile(self, show=False):
+    def save_profile(self, show=False, active=None):
         algo = self.current_algo
         profile = self.profiles.data.get(algo, {})
         user = self.user.get().strip()
@@ -372,7 +389,7 @@ class Desktop:
                 continue  # Do not persist malformed URLs or embedded credentials.
             record[field] = self.urls[mode]
         self.profiles.data[algo] = record
-        self.profiles.active = ALGOS[self.algo.get()]
+        self.profiles.active = active or algo
         try:
             self.profiles.save()
         except OSError:
@@ -394,22 +411,28 @@ class Desktop:
         if self.save_profile():
             self.hint.configure(text="Address removed from this profile.", fg=GREEN)
 
-    def change_route(self, event=None):
-        algo = ALGOS[self.algo.get()]
-        if algo != self.current_algo:
-            self.save_profile()
-            self.current_algo = algo
-            self.restore_profile()
+    def select_algo(self, algo):
+        if self.running or algo == self.current_algo:
             return
+        self.save_profile(active=algo)
+        self.current_algo = algo
+        self.restore_profile()
+
+    def change_route(self, event=None):
+        algo = self.current_algo
+        for ticker, choice in self.algo_buttons.items():
+            selected = ALGOS[ticker] == algo
+            choice.configure(bg=CYAN if selected else LINE, fg=DARK if selected else WHITE,
+                             disabledforeground=DARK if selected else MUTED)
         if self.previous in self.urls:
             self.urls[self.previous] = self.url.get()
         routes = [DIRECT, LINK, CUSTOM] if algo == "sha3-256t" else [DIRECT, CUSTOM]
-        self.controls[1].configure(values=routes)
+        self.connection.configure(values=routes)
         if self.mode.get() not in routes:
             self.mode.set(DIRECT)
         self.previous = mode = self.mode.get()
         self.url.set(POOLS[algo] if mode == DIRECT else self.urls[mode])
-        self.controls[2].configure(state="readonly" if mode == DIRECT else "normal")
+        self.url_entry.configure(state="readonly" if mode == DIRECT else "normal")
         self.hint.configure(
             fg=MUTED,
             text={
@@ -526,7 +549,7 @@ class Desktop:
             self.operation = self.submit(
                 self.start(
                     (
-                        ALGOS[self.algo.get()],
+                        self.current_algo,
                         self.url.get().strip(),
                         self.user.get(),
                         self.password.get(),

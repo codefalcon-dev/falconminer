@@ -14,7 +14,7 @@ from version import NAME, VERSION
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
-ASSETS = ("static/LICENSE", "static/codefalcon.png", "static/falcon-night.webp")
+ASSETS = ("static/LICENSE", "static/codefalcon.png", "static/falcon-night.webp", "static/bc3.png", "static/fjar.png")
 
 
 def windows():

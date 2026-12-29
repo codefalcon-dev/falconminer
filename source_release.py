@@ -30,6 +30,8 @@ FILES = (
     "test_miner.py",
     "test_desktop.py",
     "static/LICENSE",
+    "static/bc3.png",
+    "static/fjar.png",
     "static/codefalcon.png",
     "static/falcon-night.webp",
 )

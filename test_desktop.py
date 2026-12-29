@@ -56,9 +56,13 @@ class WindowTests(unittest.TestCase):
         app = self.open_app()
         from desktop import CUSTOM
 
-        def switch(index):
-            app.controls[0].current(index)
-            app.change_route()
+        def switch(ticker):
+            app.algo_buttons[ticker].invoke()
+
+        self.assertEqual(app.password_entry.cget("show"), "")
+        for ticker in ("FJAR", "BC3"):
+            self.assertEqual(app.algo_buttons[ticker]["text"], ticker)
+            self.assertTrue(app.algo_buttons[ticker]["image"])
 
         app.user.set("first.rig")
         app.password.set("not-for-disk")
@@ -69,19 +73,20 @@ class WindowTests(unittest.TestCase):
         app.url.set("stratum+tcp://example.org:1111")
         for i, (_, checked) in enumerate(app.checks):
             checked.set(i == 0)
-        switch(1)
+        switch("BC3")
         self.assertEqual(app.user.get(), "")
         self.assertNotIn("first.rig", app.wallet["values"])
         app.user.set("third.rig")
         app.select_all()
-        switch(0)
+        switch("FJAR")
+        self.assertEqual(app.password.get(), "not-for-disk")
         self.assertEqual(app.user.get(), "second.rig")
         self.assertEqual(app.url.get(), "stratum+tcp://example.org:1111")
         self.assertEqual(app.wallet["values"], ("second.rig", "first.rig"))
         self.assertEqual(sum(v.get() for _, v in app.checks), 1)
         app.wallet.current(1)
         app.forget_button.invoke()
-        switch(1)
+        switch("BC3")
         self.assertTrue(all(v.get() for _, v in app.checks))
         self.shutdown(app)
         data = self.path.with_name("settings.json").read_text()
@@ -91,7 +96,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(app.current_algo, "bc3hash")
         self.assertEqual(app.user.get(), "third.rig")
         self.assertIsNone(app.miner.task)
-        switch(0)
+        switch("FJAR")
         self.assertEqual(app.wallet["values"], ("second.rig",))
         self.assertEqual(sum(v.get() for _, v in app.checks), 1)
 
@@ -114,8 +119,7 @@ class WindowTests(unittest.TestCase):
             app.mode.set(LINK)
             app.change_route()
             self.assertEqual(app.url.get(), GATEWAY)
-            app.controls[0].current(1)
-            app.change_route()
+            app.algo_buttons["BC3"].invoke()
             self.assertEqual(app.mode.get(), DIRECT)
             self.assertEqual(app.url.get(), POOLS["bc3hash"])
             app.mode.set(CUSTOM)
@@ -124,6 +128,8 @@ class WindowTests(unittest.TestCase):
             app.user.set("wallet.rig")
             app.action.invoke()
             wait_for(lambda: app.running)
+            app.algo_buttons["FJAR"].invoke()
+            self.assertEqual(app.current_algo, "bc3hash")
             self.assertEqual(app.miner.selected, [0])
             app.action.invoke()
             wait_for(lambda: not app.running)
