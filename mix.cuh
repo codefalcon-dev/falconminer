@@ -731,67 +731,6 @@ F __noinline__ State mix_head(const Byte *data, B *schedule) {
   B h = join(x, z), l = join(y, w);
   return {h, l};
 }
-// Keep each candidate's message schedule independent. Across the group,
-// use the existing batch normalization for all four points per candidate.
-template <int K>
-F __noinline__ void middle(State (&states)[K], B (&schedule)[K][8]) {
-  for (int i = 48; i < 64; i++) {
-    struct Row {
-      B j, k, r, s;
-      Projective a, c, e, g;
-      B ac, eg, prefix;
-    } rows[K];
-    B total = small<8>(1);
-#pragma unroll 1
-    for (int u = 0; u < K; ++u) {
-      B h = states[u].h, l = states[u].l;
-      B *n = schedule[u];
-      int t = i % 8;
-      n[t] = beta(n[(t + 1) % 8]) + beta(n[(t + 2) % 8]) +
-             beta(n[(t + 6) % 8]) + beta(n[(t + 7) % 8]);
-      B j = round_power<8, P256>(h.r(245) ^ l, steps256) + beta(h ^ l);
-      B k = round_power<8, P256>(h ^ beta(~l), steps256) + mixG(h, l);
-      B r = mixG(j, k) + round_power<8, P256>(j, steps256) + rc[i];
-      B s = mixG(r, beta(l)) + round_power<8, P256>(k, steps256) + n[t] +
-            ch(j, k, r);
-
-      Row &row = rows[u];
-      row.j = j;
-      row.k = k;
-      row.r = r;
-      row.s = s;
-      row.a = project(h, 0);
-      row.c = project(l, 1);
-      row.e = project(j, 2);
-      row.g = project(r, 3);
-      row.ac = times(row.a.z, row.c.z);
-      row.eg = times(row.e.z, row.g.z);
-      row.prefix = total;
-      total = times(total, times(row.ac, row.eg));
-    }
-    // Walk backward to recover each row using the saved prefix products.
-    B inv = inverse<curve>(total);
-#pragma unroll 1
-    for (int u = K - 1; u >= 0; --u) {
-      Row &row = rows[u];
-      B h = states[u].h, l = states[u].l;
-      B j = row.j, k = row.k, r = row.r, s = row.s;
-      B each = times(inv, row.prefix);
-      inv = times(inv, times(row.ac, row.eg));
-      B left = times(each, row.eg), right = times(each, row.ac);
-      Point A = affine(row.a, times(left, row.c.z)),
-            C = affine(row.c, times(left, row.a.z)),
-            E = affine(row.e, times(right, row.g.z)),
-            G = affine(row.g, times(right, row.e.z));
-      l = h + mixG(j, r) + maj(k, r, s) + A.x + C.y + ch(j, A.y, C.x) +
-          beta(E.y) + G.x;
-      h = beta(k) + mixG(r, s) + S1(mul<8, P256>(j, k)) + maj(C.x, A.y, A.x) +
-          S0(E.x) + G.y;
-
-      states[u] = {h, l};
-    }
-  }
-}
 F __forceinline__ B product(B a, B b) { return mul<8, p256>(a, b); }
 
 // The final rounds use the public prime 2^256 - 36113. Batch inversion

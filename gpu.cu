@@ -14,10 +14,10 @@ struct Work {
   Byte header[80], target[32];
 };
 constexpr int kBc3Group = 8;
-cudaError_t ensure_windows(int id, int &threads) {
+cudaError_t ensure_windows(int id) {
   struct Setup {
     std::mutex lock;
-    int block_size = 0;
+    bool ready = false;
   };
   static std::map<int, Setup> devices;
   static std::mutex registry;
@@ -25,15 +25,13 @@ cudaError_t ensure_windows(int id, int &threads) {
   Setup &setup = devices[id];
   lookup.unlock();
   std::lock_guard<std::mutex> guard(setup.lock);
-  if (setup.block_size) {
-    threads = setup.block_size;
+  if (setup.ready)
     return cudaSuccess;
-  }
   cudaDeviceProp prop;
   auto query = cudaGetDeviceProperties(&prop, id);
   if (query != cudaSuccess)
     return query;
-  threads = prop.major == 12 && prop.minor == 0 ? 256 : 32;
+  const bool blackwell = prop.major == 12 && prop.minor == 0;
   // Leave room for the scan stack and other applications. Allocate only
   // on first BC3 use; a device retains its table for the CUDA context lifetime.
   size_t free_bytes, total_bytes;
@@ -45,9 +43,9 @@ cudaError_t ensure_windows(int id, int &threads) {
   // Prefer the larger tables only on cards with ample free memory.
   // Try the next size on allocation pressure, not on unrelated CUDA errors.
   for (int width : {22, 20, 16}) {
-    if (width == 22 && (threads != 256 || free_bytes < (size_t(24) << 30)))
+    if (width == 22 && (!blackwell || free_bytes < (size_t(24) << 30)))
       continue;
-    if (width == 20 && (threads != 256 || free_bytes < (size_t(6) << 30)))
+    if (width == 20 && (!blackwell || free_bytes < (size_t(6) << 30)))
       continue;
     entries = width == 22   ? Window<22>::entries
               : width == 20 ? Window<20>::entries
@@ -81,7 +79,7 @@ cudaError_t ensure_windows(int id, int &threads) {
     cudaFree(table.data);
     return status;
   }
-  setup.block_size = threads;
+  setup.ready = true;
   return cudaSuccess;
 }
 } // namespace
@@ -109,45 +107,158 @@ F void submit(Word idx, Word nonce, const Byte *hash, const Work &work,
   }
 }
 
-// On sm_120 allow a full register budget for one 256-thread block.
-// Earlier architectures keep the build's register cap and original grid.
-template <bool BC>
-__global__ void
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-__launch_bounds__(256, 1)
-#endif
-    scan(Work work, Word count, Result *result) {
-  constexpr int K = BC ? kBc3Group : 1;
-  Word idx = (blockIdx.x * blockDim.x + threadIdx.x) * K;
+__global__ void scan_fjar(Work work, Word count, Result *result) {
+  Word idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= count)
     return;
+  Word nonce;
+  memcpy(&nonce, work.header + 76, 4);
+  nonce += idx;
+  memcpy(work.header + 76, &nonce, 4);
+  Byte hash[32];
+  sha3_256t(work.header, hash);
+  submit(idx, nonce, hash, work, result);
+}
+
+// Column-major scratch: eight rotating schedule words, h/l, then j/k/r/s.
+// Adjacent lanes read adjacent candidates. Each stage runs in stream order.
+constexpr Word kColumns = 14;
+constexpr Word kChunk = 348160;
+__global__ void initialize(Work work, B *d, Word count, Word base) {
+  Word id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= count)
+    return;
+  Word nonce;
+  memcpy(&nonce, work.header + 76, 4);
+  nonce += base + id;
+  memcpy(work.header + 76, &nonce, 4);
+  B n[8];
+  State pair = start_bc3(work.header, n);
+  for (int i = 0; i < 8; i++)
+    d[id + i * count] = n[i];
+  d[id + 8 * count] = pair.h;
+  d[id + 9 * count] = pair.l;
+}
+__global__ void pow_phase(B *d, Word count, int i) {
+  Word id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= count)
+    return;
+  d += id;
+  B h = d[8 * count], l = d[9 * count];
+  int t = i % 8;
+  B nt = beta(d[((t + 1) % 8) * count]) + beta(d[((t + 2) % 8) * count]) +
+         beta(d[((t + 6) % 8) * count]) + beta(d[((t + 7) % 8) * count]);
+  d[t * count] = nt;
+  B j = round_power<8, P256>(h.r(245) ^ l, steps256) + beta(h ^ l);
+  B k = round_power<8, P256>(h ^ beta(~l), steps256) + mixG(h, l);
+  B r = mixG(j, k) + round_power<8, P256>(j, steps256) + rc[i];
+  B s = mixG(r, beta(l)) + round_power<8, P256>(k, steps256) + nt + ch(j, k, r);
+  d[10 * count] = j;
+  d[11 * count] = k;
+  d[12 * count] = r;
+  d[13 * count] = s;
+}
+// Batch the four points per candidate across independent rows. The last
+// group may be short; only include rows that exist in both passes.
+template <int K>
+__global__ __launch_bounds__(256, 1) void point_phase(B *d, Word count) {
+  Word id = blockIdx.x * blockDim.x + threadIdx.x;
+  Word stride = (count + K - 1) / K;
+  if (id >= stride)
+    return;
+  struct Row {
+    Projective a, c, e, g;
+    B ac, eg, prefix;
+  } rows[K];
+  B total = small<8>(1);
+#pragma unroll 1
+  for (int u = 0; u < K; ++u) {
+    Word idx = id + u * stride;
+    if (idx >= count)
+      break;
+    Row &row = rows[u];
+    row.a = project(d[idx + 8 * count], 0);
+    row.c = project(d[idx + 9 * count], 1);
+    row.e = project(d[idx + 10 * count], 2);
+    row.g = project(d[idx + 12 * count], 3);
+    row.ac = times(row.a.z, row.c.z);
+    row.eg = times(row.e.z, row.g.z);
+    row.prefix = total;
+    total = times(total, times(row.ac, row.eg));
+  }
+  B inv = inverse<curve>(total);
+#pragma unroll 1
+  for (int u = K - 1; u >= 0; --u) {
+    Word idx = id + u * stride;
+    if (idx >= count)
+      continue;
+    Row &row = rows[u];
+    B h = d[idx + 8 * count], l = d[idx + 9 * count], j = d[idx + 10 * count],
+      k = d[idx + 11 * count], r = d[idx + 12 * count], s = d[idx + 13 * count];
+    B each = times(inv, row.prefix);
+    inv = times(inv, times(row.ac, row.eg));
+    B left = times(each, row.eg), right = times(each, row.ac);
+    Point A = affine(row.a, times(left, row.c.z)),
+          C = affine(row.c, times(left, row.a.z)),
+          E = affine(row.e, times(right, row.g.z)),
+          G = affine(row.g, times(right, row.e.z));
+    l = h + mixG(j, r) + maj(k, r, s) + A.x + C.y + ch(j, A.y, C.x) +
+        beta(E.y) + G.x;
+    h = beta(k) + mixG(r, s) + S1(mul<8, P256>(j, k)) + maj(C.x, A.y, A.x) +
+        S0(E.x) + G.y;
+
+    d[idx + 8 * count] = h;
+    d[idx + 9 * count] = l;
+  }
+}
+template <int K>
+__global__ __launch_bounds__(256, 1) void complete(Work work, B *d, Word count,
+                                                   Word base, Result *out) {
+  Word id = blockIdx.x * blockDim.x + threadIdx.x, stride = (count + K - 1) / K;
+  if (id >= stride)
+    return;
+  // Only the final transform needs padding. Never submit a duplicate.
+  State states[K];
+#pragma unroll 1
+  for (int u = 0; u < K; ++u) {
+    Word idx = id + u * stride < count ? id + u * stride : id;
+    states[u] = {d[idx + 8 * count], d[idx + 9 * count]};
+  }
+  finish(states);
   Word first;
   memcpy(&first, work.header + 76, 4);
-  first += idx;
-  [[maybe_unused]] State states[K];
-  if constexpr (BC) {
-    B schedule[K][8];
 #pragma unroll 1
-    for (int i = 0; i < K; ++i) {
-      // Pad a partial group for finish(), but never submit the padding.
-      Word nonce = first + (idx + i < count ? i : 0);
-      memcpy(work.header + 76, &nonce, 4);
-      states[i] = start_bc3(work.header, schedule[i]);
-    }
-    middle(states, schedule);
-    finish(states);
-  }
-#pragma unroll 1
-  for (int i = 0; i < K && idx + i < count; ++i) {
-    Word nonce = first + i;
+  for (int u = 0; u < K; ++u) {
+    Word idx = id + u * stride;
+    if (idx >= count)
+      break;
+    Word nonce = first + base + idx;
     memcpy(work.header + 76, &nonce, 4);
     Byte hash[32];
-    if constexpr (BC)
-      end_bc3(work.header, hash, states[i].h + beta(states[i].l));
-    else
-      sha3_256t(work.header, hash);
-    submit(idx + i, nonce, hash, work, result);
+    end_bc3(work.header, hash, states[u].h + beta(states[u].l));
+    submit(base + idx, nonce, hash, work, out);
   }
+}
+
+cudaError_t launch_bc3(Work work, Word count, Word base, Result *out,
+                       B *scratch, int threads) {
+  const Word single = (count + threads - 1) / threads;
+  const Word batch = threads * kBc3Group;
+  const Word grouped = (count + batch - 1) / batch;
+  initialize<<<single, threads>>>(work, scratch, count, base);
+  auto status = cudaGetLastError();
+  for (int i = 48; i < 64 && status == cudaSuccess; ++i) {
+    pow_phase<<<single, threads>>>(scratch, count, i);
+    status = cudaGetLastError();
+    if (status != cudaSuccess)
+      break;
+    point_phase<kBc3Group><<<grouped, threads>>>(scratch, count);
+    status = cudaGetLastError();
+  }
+  if (status != cudaSuccess)
+    return status;
+  complete<kBc3Group><<<grouped, threads>>>(work, scratch, count, base, out);
+  return cudaGetLastError();
 }
 } // namespace
 #ifdef _WIN32
@@ -174,21 +285,38 @@ API int fm_name(int id, char *name) {
 API int fm_scan_v2(int id, int algo, const Byte *header, const Byte *target,
                    Word n, Result *out) {
   CHECK(cudaSetDevice(id));
-  int threads = 0;
   if (algo)
-    CHECK(ensure_windows(id, threads));
+    CHECK(ensure_windows(id));
   Work work;
   memcpy(work.header, header, 80);
   memcpy(work.target, target, 32);
+  if (!n)
+    return cudaErrorInvalidValue;
   Result *d;
-  CHECK(cudaMalloc(&d, sizeof(Result)));
-  auto status = cudaMemset(d, 0, sizeof(Result));
-  if (status == cudaSuccess) {
-    if (algo) {
-      const Word batch = threads * kBc3Group;
-      scan<true><<<(n + batch - 1) / batch, threads>>>(work, n, d);
-    } else
-      scan<false><<<(n + 127) / 128, 128>>>(work, n, d);
+  // Reuse bounded scratch for callers scanning a larger nonce interval.
+  constexpr size_t offset =
+      (sizeof(Result) + alignof(B) - 1) & ~(alignof(B) - 1);
+  Word capacity = algo ? (n < kChunk ? n : kChunk) : 0;
+  cudaError_t status;
+  for (;;) {
+    status = cudaMalloc(&d, offset + size_t(capacity) * kColumns * sizeof(B));
+    if (status == cudaSuccess)
+      break;
+    if (status != cudaErrorMemoryAllocation || capacity <= 2048)
+      return status;
+    cudaGetLastError();
+    capacity /= 2;
+  }
+  status = cudaMemset(d, 0, sizeof(Result));
+  if (status == cudaSuccess && algo) {
+    B *scratch = reinterpret_cast<B *>(reinterpret_cast<Byte *>(d) + offset);
+    for (Word base = 0; base < n && status == cudaSuccess;) {
+      Word count = n - base < capacity ? n - base : capacity;
+      status = launch_bc3(work, count, base, d, scratch, 256);
+      base += count;
+    }
+  } else if (status == cudaSuccess) {
+    scan_fjar<<<(n + 127) / 128, 128>>>(work, n, d);
     status = cudaGetLastError();
   }
   if (status == cudaSuccess)

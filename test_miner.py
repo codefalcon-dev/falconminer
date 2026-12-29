@@ -210,6 +210,24 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
         full = cuda.scan(0, True, header + start.to_bytes(4, "little"), b"\xff" * 32, 2049)
         self.assertEqual(full.count, 2049)
 
+    def test_bc3_chunk_boundary(self):
+        # Include a one-candidate tail and check that the first sample survives.
+        n = 348160 + 1
+        header = bytes(range(76))
+        start = 2**32 - n
+        msg = header + start.to_bytes(4, "little")
+        result = cuda.scan(0, True, msg, b"\xff" * 32, n)
+        self.assertEqual(result.count, n)
+        first = cuda.scan(0, True, msg, bytes(32), 1)
+        self.assertEqual(bytes(result.sample), bytes(first.sample))
+        target = ((1 << 242) - 1).to_bytes(32, "little")
+        def hits(offset, count):
+            msg = header + (start + offset).to_bytes(4, "little")
+            answer = cuda.scan(0, True, msg, target, count)
+            self.assertLessEqual(answer.count, 64)
+            return sorted(zip(answer.nonce[:answer.count], map(bytes, answer.proofs[:answer.count])))
+        self.assertEqual(hits(0, n), hits(0, 170000) + hits(170000, n - 170000))
+
     def test_network_target_and_proofs(self):
         self.assertEqual(block_target("1d00ffff"), DIFF1)
         self.assertEqual(block_target("1c1c9b34"), 0x1C9B34 << 200)
