@@ -24,6 +24,7 @@ POOLS = {
     "sha3-256t": "stratum+tcp://stratum.codefalcon.dev:8758",
     "bc3hash": "stratum+tcp://stratum.codefalcon.dev:8757",
 }
+TICKERS = {"sha3-256t": "FJAR", "bc3hash": "BC3"}
 GATEWAY = "stratum+tcp://127.0.0.1:3333"
 DIFF1 = 65535 << 208
 MAX = (1 << 256) - 1
@@ -53,15 +54,24 @@ class BlockStore:
             path = base / "FalconMiner" / "blocks.sqlite3"
         self.path = path
 
-    def count(self, proof=None):
+    def counts(self, algo=None, proof=None):
+        totals = dict.fromkeys(TICKERS, 0)
         if proof is None and not self.path.exists():
-            return 0
+            return totals, 0
+        if proof is not None and algo not in TICKERS:
+            raise ValueError("Missing block algorithm")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS blocks (proof BLOB PRIMARY KEY)")
+            # Older clients still write proof-only rows. Never infer their coin from a profile.
+            legacy = 0
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='blocks'").fetchone():
+                legacy = db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+            db.execute("CREATE TABLE IF NOT EXISTS coin_blocks ("
+                       "algo TEXT NOT NULL, proof BLOB NOT NULL, PRIMARY KEY (algo, proof))")
             if proof is not None:
-                db.execute("INSERT OR IGNORE INTO blocks VALUES (?)", (proof,))
-            return db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+                db.execute("INSERT OR IGNORE INTO coin_blocks VALUES (?, ?)", (algo, proof))
+            totals.update(db.execute("SELECT algo, COUNT(*) FROM coin_blocks GROUP BY algo"))
+            return totals, legacy
 
 
 class RollingRate:
@@ -232,9 +242,11 @@ class Miner:
         self.events = deque(maxlen=40)
         self.store = BlockStore(block_path)
         try:
-            self.blocks = self.store.count()
+            self.block_counts, legacy = self.store.counts()
+            if legacy:
+                self.log(f"Unassigned blocks from older versions: {legacy} (not included in coin totals)")
         except (OSError, sqlite3.Error):
-            self.blocks = None
+            self.block_counts = dict.fromkeys(TICKERS)
             self.log("Lifetime block counter unavailable")
         self.history = deque(maxlen=120)
         self.reset()
@@ -294,12 +306,17 @@ class Miner:
         self.final_accepted_hps = self.accepted_hps()
         self.started = None
 
+    @property
+    def blocks(self):
+        return self.block_counts.get(self.algo)
+
     def snapshot(self):
         return {
             "names": self.names,
             "rates": list(self.rates),
             "selected": self.selected,
             "blocks": self.blocks,
+            "block_counts": self.block_counts.copy(),
             "accepted": self.accepted,
             "accepted_hps": self.accepted_hps(),
             "accepted_window": self.accepted_window(),
@@ -485,10 +502,10 @@ class Miner:
                              f" / GPU {gpu} batch {batch}: {counts[0]} accepted, {counts[1]} rejected")
                     if ok and candidate is not None:
                         try:
-                            self.blocks = self.store.count(candidate)
-                            self.log(f"Block found / lifetime {self.blocks}")
+                            self.block_counts, _ = self.store.counts(self.algo, candidate)
+                            self.log(f"{TICKERS[self.algo]} block found / lifetime {self.blocks}")
                         except (OSError, sqlite3.Error):
-                            self.log("Block found / could not save lifetime count")
+                            self.log(f"{TICKERS[self.algo]} block found / could not save lifetime count")
                 elif method == "client.reconnect":
                     raise ConnectionError("Pool requested reconnect")
 

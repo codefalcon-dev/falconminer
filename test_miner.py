@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -244,11 +245,21 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "counter.sqlite3"
             miner = Miner(path)
-            self.assertEqual(miner.blocks, 0)
+            empty = {"bc3hash": 0, "sha3-256t": 0}
+            self.assertEqual(miner.block_counts, empty)
             proof = bytes(range(32))
-            self.assertEqual(miner.store.count(proof), 1)
-            self.assertEqual(miner.store.count(proof), 1)
-            self.assertEqual(Miner(path).blocks, 1)
+            db = sqlite3.connect(path)
+            with db:
+                db.execute("CREATE TABLE blocks (proof BLOB PRIMARY KEY)")
+                db.execute("INSERT INTO blocks VALUES (?)", (proof,))
+            db.close()
+            self.assertEqual(miner.store.counts(), (empty, 1))
+            for _ in range(2):
+                counts, legacy = miner.store.counts("bc3hash", proof)
+                self.assertEqual(counts, {"bc3hash": 1, "sha3-256t": 0})
+                self.assertEqual(legacy, 1)
+            miner.store.counts("sha3-256t", proof)
+            self.assertEqual(Miner(path).block_counts, {"bc3hash": 1, "sha3-256t": 1})
 
     def test_falconlink(self):
         # Fixture generated with FalconLink-Gateway 0.14.3 ClassicJob.notify/proof.
@@ -365,7 +376,9 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
             finally:
                 await miner.stop()
             self.assertFalse(miner.snapshot()["running"])
-            self.assertEqual(Miner(path).blocks, 1 if blocks else 0)
+            self.assertEqual(Miner(path).block_counts, {"bc3hash": 0, "sha3-256t": int(blocks)})
+            if blocks:
+                self.assertTrue(any("FJAR block found" in e for e in miner.events))
 
     async def test_rejected_block_not_counted(self):
         await self.exercise(False, blocks=True)

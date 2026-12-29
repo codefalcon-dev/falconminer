@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 import cuda
-from miner import GATEWAY, POOLS, Miner, endpoint
+from miner import GATEWAY, POOLS, TICKERS, Miner, endpoint
 from version import NAME, VERSION
 
 DARK, PANEL, FIELD, LINE = "#050d15", "#0c1b28", "#07131e", "#203b4c"
@@ -21,7 +21,7 @@ FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 ASSETS = Path(__file__).with_name("static")
 DIRECT, LINK, CUSTOM = "CodeFalcon Pool", "FalconLink-Gateway", "Custom Stratum"
-ALGOS = {"FJAR": "sha3-256t", "BC3": "bc3hash"}
+ALGOS = {ticker: algo for algo, ticker in TICKERS.items()}
 
 
 class Profiles:
@@ -260,7 +260,7 @@ class Desktop:
                     "HASHRATE  /  60 S",
                     "ACCEPTED",
                     "REJECTED",
-                    "BLOCKS  /  ALL TIME",
+                    "BLOCKS",
                     "RESPONSE",
                     "UPTIME",
                 ),
@@ -271,7 +271,10 @@ class Desktop:
             box = panel(bar)
             box.configure(padx=10)
             box.grid(row=0, column=i, sticky="ew", padx=(0 if not i else 4, 0 if i == 5 else 4))
-            label(box, name, 11, MUTED, True).pack(fill="x")
+            title = label(box, name, 11, MUTED, True)
+            title.pack(fill="x")
+            if name == "BLOCKS":
+                self.block_title = title
             val = label(box, "--", 20, color, True)
             val.pack(fill="x", pady=(3, 0))
             self.values.append(val)
@@ -426,6 +429,11 @@ class Desktop:
         if self.save_profile():
             self.hint.configure(text="Address removed from this profile.", fg=GREEN)
 
+    def show_blocks(self):
+        self.block_title.configure(text=f"{TICKERS[self.current_algo]}  /  BLOCKS")
+        count = self.miner.block_counts[self.current_algo]
+        self.values[3].configure(text=count if count is not None else "--")
+
     def select_algo(self, algo):
         if self.running or algo == self.current_algo:
             return
@@ -435,6 +443,7 @@ class Desktop:
 
     def change_route(self, event=None):
         algo = self.current_algo
+        self.show_blocks()
         for ticker, choice in self.algo_buttons.items():
             selected = ALGOS[ticker] == algo
             choice.state(["selected" if selected else "!selected"])
@@ -631,11 +640,12 @@ class Desktop:
             self.action.configure(state="normal")
         h, remainder = divmod(s["uptime"], 3600)
         m, sec = divmod(remainder, 60)
+        blocks = s["block_counts"][self.current_algo]
         values = [
             rate(sum(s["rates"])),
             s["accepted"],
             s["rejected"],
-            s["blocks"] if s["blocks"] is not None else "--",
+            blocks if blocks is not None else "--",
             f"{s['latency']} ms" if s["latency"] else "--",
             f"{h:02}:{m:02}:{sec:02}",
         ]

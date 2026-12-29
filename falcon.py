@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from miner import BatchTuner, GATEWAY, POOLS, Miner
+from miner import BatchTuner, GATEWAY, POOLS, TICKERS, Miner
 from version import NAME
 
 
@@ -64,7 +64,7 @@ async def cli(miner, args):
                     f" | accepted work (session est.): {miner.accepted_hps():,.1f} H/s"
                     f" | rig (60s): {sum(miner.rates):,.1f} H/s"
                     f" | accepted work ({int(seconds)}s, {count} shares): {recent:,.1f} H/s"
-                    f" | lifetime blocks: {miner.blocks if miner.blocks is not None else '--'}",
+                    f" | {TICKERS[miner.algo]} lifetime blocks: {miner.blocks if miner.blocks is not None else '--'}",
                     flush=True,
                 )
         await miner.task

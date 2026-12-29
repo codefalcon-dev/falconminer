@@ -52,6 +52,17 @@ class WindowTests(unittest.TestCase):
             app.close()
             app.root.mainloop()
 
+    def test_coin_blocks(self):
+        app = self.open_app()
+        app.miner.block_counts = {"bc3hash": 2, "sha3-256t": 5}
+        snapshot = app.miner.snapshot()
+        for ticker, expected in [("BC3", "2"), ("FJAR", "5"), ("BC3", "2")]:
+            app.algo_buttons[ticker].invoke()
+            self.assertIn(ticker, app.block_title["text"])
+            self.assertEqual(str(app.values[3]["text"]), expected)
+            app.render(snapshot)
+            self.assertEqual(str(app.values[3]["text"]), expected)
+
     def test_profiles(self):
         app = self.open_app()
         from desktop import CUSTOM
