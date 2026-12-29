@@ -33,6 +33,20 @@ def devices():
     return names
 
 
+def sm_count(index):
+    """Query the visible device, respecting CUDA_VISIBLE_DEVICES remapping."""
+    try:
+        driver = c.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        device, count = c.c_int(), c.c_int()
+        # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+        if not (driver.cuInit(0) or driver.cuDeviceGet(c.byref(device), index)
+                or driver.cuDeviceGetAttribute(c.byref(count), 16, device)):
+            return count.value
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
 def device_keys(names):
     """Follow physical cards when CUDA ordinals change, including identical models."""
     try:

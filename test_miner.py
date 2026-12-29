@@ -25,6 +25,33 @@ JOB = [
 
 
 class TestTuner(unittest.TestCase):
+    def test_bc3_wave_selection(self):
+        with patch("cuda.sm_count", return_value=68) as sm:
+            tuner = BatchTuner.for_device(True, "RTX 3080", 1)
+            sm.assert_called_once_with(1)
+        for n, duration in [(139264, 0.19), (278528, 0.378)]:
+            for _ in range(7 if n == 139264 else 5):
+                self.assertEqual(tuner.choose(1 << 26), n)
+                tuner.observe(n, duration, 1, 1 << 26)
+        self.assertTrue(tuner.locked)
+        self.assertEqual(tuner.batch, 139264)
+        self.assertEqual(tuner.choose(20000), 16384)
+        self.assertEqual(tuner.choose(1 << 26), 139264)
+
+    def test_bc3_wave_latency_and_fallback(self):
+        tuner = BatchTuner(True, "RTX 4060", 24)
+        self.assertEqual(tuner.batch, 49152)
+        for _ in range(7):
+            tuner.observe(tuner.choose(100000), .6, 1, 100000)
+        self.assertEqual(tuner.batch, 43520)
+        for _ in range(5):
+            tuner.observe(tuner.choose(100000), .4, 1, 100000)
+        self.assertTrue(tuner.locked)
+        self.assertEqual(tuner.batch, 43520)
+        self.assertEqual(BatchTuner(True, "GPU", 0).batch, 2048)
+        self.assertEqual(BatchTuner(False, "GPU", 24).batch, 1 << 20)
+        self.assertEqual(BatchTuner(True, "RTX 5090", 170).batch, 348160)
+
     def test_5090_fast_start(self):
         name = "NVIDIA GeForce RTX 5090"
         tuner = BatchTuner(True, name)

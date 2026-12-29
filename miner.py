@@ -145,8 +145,13 @@ def prefix(job, extra):
 class BatchTuner:
     """Time live scans independently per GPU, without reserving extra nonces."""
 
-    def __init__(self, bc, name=""):
+    @classmethod
+    def for_device(cls, bc, name, device):
+        return cls(bc, name, cuda.sm_count(device) if bc else 0)
+
+    def __init__(self, bc, name="", sms=0):
         self.fast_start = bc and name.strip().endswith("RTX 5090")
+        self.wave = 0
         self.sizes = (
             2048, 4096, 5440, 8192, 10880, 16384, 21760, 30720, 32768, 43520,
             49152, 61440, 65536, 87040, 98304, 104448, 130560, 139264, 174080,
@@ -159,10 +164,15 @@ class BatchTuner:
             self.sizes = (2048, 4096, 5440, 8192, 10880, 16384, 21760, 32640, 38080, 43520,
                           54400, 65280, 76160, 87040, 108800, 136000, 163200, 190400, 217600,
                           261120, 304640, 348160)
+        elif bc and 1 <= sms <= 170:
+            # The grouped CUDA stages process 8 candidates per thread, 256 threads per block.
+            self.wave = sms * 8 * 256
+            smaller = {n for n in self.sizes if n < self.wave}
+            self.sizes = tuple(sorted(smaller)) + tuple(range(self.wave, 348161, self.wave))
         self.restart()
 
     def restart(self):
-        self.batch = self.sizes[-1] if self.fast_start else self.sizes[0]
+        self.batch = self.sizes[-1] if self.fast_start else (self.wave or self.sizes[0])
         self.best = None
         self.peak_rate = 0.0
         self.locked = False
@@ -175,9 +185,9 @@ class BatchTuner:
         # Reopen the search after a change in pool difficulty unlocks larger grids.
         ceiling = next((n for n in reversed(self.sizes) if n <= limit), 0)
         if self.ceiling != ceiling:
-            if self.fast_start:
+            if self.fast_start or self.wave:
                 self.restart()
-                self.batch = ceiling or self.sizes[0]
+                self.batch = min(self.batch, ceiling or self.sizes[0])
             elif self.batch > limit or (self.locked and self.batch == self.ceiling):
                 self.restart()
             self.ceiling = ceiling
@@ -206,6 +216,14 @@ class BatchTuner:
             return
 
         report = f"batch {n}: {rate:,.0f} H/s, {duration * 1000:.1f} ms"
+        if self.wave and self.best is None and duration > 0.5 and n > self.sizes[0]:
+            self.batch = self.sizes[self.sizes.index(n) - 1]
+            return report
+        if self.wave and n < self.wave:
+            # A pool cap or a slow first wave already ruled out larger launches.
+            self.best = rate, n
+            self.locked = True
+            return report + f" / selected {n}"
         if self.fast_start:
             # Descend through the measured range. If even that is too slow,
             # keep stepping down until a responsive launch is available.
@@ -349,7 +367,7 @@ class Miner:
         address = endpoint(url or POOLS[algo])
         self.reset()
         self.algo, self.url, self.selected = algo, url or POOLS[algo], ids
-        self.tuners = {i: BatchTuner(algo == "bc3hash", self.names[i]) for i in ids}
+        self.tuners = {i: BatchTuner.for_device(algo == "bc3hash", self.names[i], i) for i in ids}
         self.started = time.monotonic()
         self.state = "Connecting"
         self.task = asyncio.create_task(self.run(address, user.strip(), password))

@@ -84,7 +84,7 @@ def benchmark(args):
         print(f"{NAME} / {names[i]} / {args.algo} / offline", flush=True)
         cuda.selftest(i)
         bc = args.algo == "bc3hash"
-        tuner = BatchTuner(bc, names[i])
+        tuner = BatchTuner.for_device(bc, names[i], i)
         pos = 0
         while not tuner.locked:
             n = tuner.batch
