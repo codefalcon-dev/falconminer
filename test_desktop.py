@@ -126,13 +126,21 @@ class WindowTests(unittest.TestCase):
             app.change_route()
             app.url.set("127.0.0.1:1")
             app.user.set("wallet.rig")
+            coin = app.algo_buttons["BC3"]
+            self.assertTrue(coin.instate(["selected", "!disabled"]))
             app.action.invoke()
             wait_for(lambda: app.running)
+            self.assertTrue(coin.instate(["selected", "disabled"]))
+            for choice in app.algo_buttons.values():
+                image = str(choice.icon)
+                spec = tuple(map(str, root.tk.splitlist(choice["image"])))
+                self.assertEqual(spec, (image, "disabled", image))
             app.algo_buttons["FJAR"].invoke()
             self.assertEqual(app.current_algo, "bc3hash")
             self.assertEqual(app.miner.selected, [0])
             app.action.invoke()
             wait_for(lambda: not app.running)
+            self.assertTrue(coin.instate(["selected", "!disabled"]))
             app.all.invoke()
             self.assertTrue(all(var.get() for _, var in app.checks))
         finally:

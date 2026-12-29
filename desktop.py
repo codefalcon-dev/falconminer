@@ -171,6 +171,18 @@ class Desktop:
     def theme(self):
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        # Keep logo pixels intact: classic Tk buttons stipple disabled images.
+        style.configure(
+            "Coin.TButton", font=(FONT, -14, "bold"), background="#000000",
+            padding=(8, 4), borderwidth=2, relief="raised", anchor="center",
+        )
+        border = [("selected", CYAN), ("!disabled", "active", MUTED), ("", LINE)]
+        style.map(
+            "Coin.TButton",
+            background=[("", "#000000")],
+            foreground=[("selected", CYAN), ("disabled", MUTED), ("", WHITE)],
+            bordercolor=border, lightcolor=border, darkcolor=border,
+        )
         style.configure(
             "TCombobox",
             fieldbackground=FIELD,
@@ -310,7 +322,10 @@ class Desktop:
         self.algo_buttons = {}
         for col, (ticker, algo) in enumerate(ALGOS.items()):
             selector.columnconfigure(col, weight=1, uniform="coins")
-            choice = button(selector, ticker, lambda value=algo: self.select_algo(value))
+            choice = ttk.Button(
+                selector, text=ticker, style="Coin.TButton", cursor="hand2",
+                command=lambda value=algo: self.select_algo(value),
+            )
             path = ASSETS / f"{ticker.lower()}.png"
             try:
                 from PIL import Image, ImageTk
@@ -321,7 +336,7 @@ class Desktop:
                 with Image.open(path) as icon:
                     icon.thumbnail((24, 24), Image.LANCZOS)
                     choice.icon = ImageTk.PhotoImage(icon, master=self.root)
-            choice.configure(image=choice.icon, compound="left", padx=8, pady=5)
+            choice.configure(image=(choice.icon, "disabled", choice.icon), compound="left")
             choice.grid(row=0, column=col, sticky="ew", padx=(0, 4) if not col else (4, 0))
             self.algo_buttons[ticker] = choice
             self.controls.append(choice)
@@ -422,8 +437,7 @@ class Desktop:
         algo = self.current_algo
         for ticker, choice in self.algo_buttons.items():
             selected = ALGOS[ticker] == algo
-            choice.configure(bg=CYAN if selected else LINE, fg=DARK if selected else WHITE,
-                             disabledforeground=DARK if selected else MUTED)
+            choice.state(["selected" if selected else "!selected"])
         if self.previous in self.urls:
             self.urls[self.previous] = self.url.get()
         routes = [DIRECT, LINK, CUSTOM] if algo == "sha3-256t" else [DIRECT, CUSTOM]
@@ -592,6 +606,8 @@ class Desktop:
         running = s["running"]
         if running != self.running:
             self.running = running
+            for choice in self.algo_buttons.values():
+                choice.configure(cursor="arrow" if running else "hand2")
             for widget in [
                 *self.controls,
                 self.save_button,

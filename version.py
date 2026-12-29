@@ -1,3 +1,3 @@
 """Single release version for desktop, CLI, pool agent and packages."""
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 NAME = f"FalconMiner-v{VERSION}"
