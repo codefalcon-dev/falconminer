@@ -128,7 +128,12 @@ F __forceinline__ U<N> reduce_product(const Word *t) {
     out = out.add(shifted, hi);
     carry += Wide(t[2 * N - 1]) + hi;
   }
-  Wide f = carry * Word(C);
+  // For a single small limb, carry <= C, so this product fits in a word.
+  Wide f;
+  if constexpr (C <= 65535)
+    f = Word(carry) * Word(C);
+  else
+    f = carry * Word(C);
   U<N> fold = small<N>(f);
   if constexpr (C == curve) {
     Wide upper = (f >> 32) + carry;
@@ -165,6 +170,18 @@ template <int N, Wide C> F __forceinline__ U<N> mul(U<N> a, U<N> b) {
             "r"(Word(p[3] >> 32)), "r"(Word(p[4])), "r"(Word(p[4] >> 32)),
             "r"(Word(p[5])), "r"(Word(p[5] >> 32)), "r"(Word(p[6])),
             "r"(Word(p[6] >> 32)), "r"(Word(p[7])), "r"(Word(p[7] >> 32)));
+    } else if constexpr (N == 4) {
+      Wide p[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        p[j] = Wide(a.v[i]) * b.v[j] + t[i + j];
+      t[i] = Word(p[0]);
+      asm("add.cc.u32 %0,%4,%5; addc.cc.u32 %1,%6,%7; addc.cc.u32 %2,%8,%9; "
+          "addc.u32 %3,%10,0;"
+          : "=r"(t[i + 1]), "=r"(t[i + 2]), "=r"(t[i + 3]), "=r"(t[i + 4])
+          : "r"(Word(p[0] >> 32)), "r"(Word(p[1])), "r"(Word(p[1] >> 32)),
+            "r"(Word(p[2])), "r"(Word(p[2] >> 32)), "r"(Word(p[3])),
+            "r"(Word(p[3] >> 32)));
     } else {
       Wide z = 0;
       for (int j = 0; j < N; j++) {
@@ -362,6 +379,66 @@ template <int N, Wide C> F __noinline__ U<N> power(U<N> a, U<N> e) {
   }
   return x;
 }
+// The three public round exponents never change. Decode them once at
+// compile time, using the standard left-to-right sliding window method.
+// The general power() above still handles variable setup exponents.
+struct Step {
+  Byte squares, odd_index;
+};
+template <int N, int W> struct Schedule {
+  Step steps[(32 * N + W - 1) / W] = {};
+  int size = 0;
+
+  constexpr Schedule() = default;
+  constexpr Schedule(U<N> exponent) {
+    int bit = 32 * N - 1;
+    int previous = 32 * N;
+    while (bit >= 0) {
+      if (!((exponent.v[bit / 32] >> (bit % 32)) & 1)) {
+        --bit;
+        continue;
+      }
+      int low = bit >= W - 1 ? bit - W + 1 : 0;
+      while (!((exponent.v[low / 32] >> (low % 32)) & 1))
+        ++low;
+      Word digit = 0;
+      for (int j = bit; j >= low; --j)
+        digit = (digit << 1) | ((exponent.v[j / 32] >> (j % 32)) & 1);
+      steps[size++] = {Byte(previous - low), Byte(digit / 2)};
+      previous = low;
+      bit = low - 1;
+    }
+  }
+};
+static_assert((E64.v[0] & E128.v[0] & E256.v[0] & 1) != 0,
+              "Round schedules require odd exponents");
+D Schedule<2, 3> steps64 = Schedule<2, 3>(E64);
+D Schedule<4, 4> steps128 = Schedule<4, 4>(E128);
+D Schedule<8, 4> steps256 = Schedule<8, 4>(E256);
+
+template <int N, Wide C, int W>
+F __noinline__ U<N> round_power(U<N> a, const Schedule<N, W> &plan) {
+  U<N> odd[1 << (W - 1)];
+  odd[0] = a;
+  U<N> a2 = mul<N, C>(a, a);
+#pragma unroll 1
+  for (int i = 1; i < (1 << (W - 1)); ++i)
+    odd[i] = mul<N, C>(odd[i - 1], a2);
+  U<N> x = odd[plan.steps[0].odd_index];
+#pragma unroll 1
+  for (int i = 1; i < plan.size; ++i) {
+    Step step = plan.steps[i];
+#pragma unroll 1
+    for (int j = 0; j < step.squares; ++j) {
+      if constexpr (N == 8)
+        x = square<C>(x);
+      else
+        x = mul<N, C>(x, x);
+    }
+    x = mul<N, C>(x, odd[step.odd_index]);
+  }
+  return x;
+}
 F B plusP(B a, B b) {
   Word h;
   a = a.add(b, h);
@@ -489,7 +566,7 @@ template <int W> __global__ void prepare_windows(int offset, Point *table) {
   int bit = (row % Layout::positions) * W;
   int limb = bit / 32, shift = bit % 32;
   Word digit = id % Layout::digits + 1;
-  // The last 20-bit window contains only the top 16 bits.
+  // The most significant window may be narrower than W.
   if (limb == 7 && digit > (~0u >> shift))
     return;
   B k = {};
@@ -544,6 +621,8 @@ F Point affine(Projective p, B inv) {
 }
 
 F Projective project(B k, int index) {
+  if (windows.width == 22)
+    return project_window<22>(k, index);
   return windows.width == 20 ? project_window<20>(k, index)
                              : project_window<16>(k, index);
 }
@@ -611,9 +690,10 @@ F __noinline__ State mix_head(const Byte *data, B *schedule) {
         m = m + mixG(a[(t + j) % 8], a[(t + j + 4) % 8]);
       a[t] = m;
     }
-    auto d1 = power<2, P64>(c[0] ^ s0(c[1]), E64) + c[5].r(7) + c[4].r(51);
-    auto d2 = power<2, P64>(c[2] ^ s1(c[3]), E64) + ch(c[4], c[5], c[6]) +
-              maj(c[0], c[3], c[7]);
+    auto d1 =
+        round_power<2, P64>(c[0] ^ s0(c[1]), steps64) + c[5].r(7) + c[4].r(51);
+    auto d2 = round_power<2, P64>(c[2] ^ s1(c[3]), steps64) +
+              ch(c[4], c[5], c[6]) + maj(c[0], c[3], c[7]);
     auto d3 = c[7] + S0(c[6]) + cast<2>(rc[i]);
     auto d4 = c[4] + S1(c[0]) + d1 + a[t] + small_fixed<2, p64>(d3, powers64);
     c[7] = c[6];
@@ -634,8 +714,10 @@ F __noinline__ State mix_head(const Byte *data, B *schedule) {
     int t = i % 8;
     m[t] = beta(m[t]) + beta(m[(t + 1) % 8]) + beta(m[(t + 4) % 8]) +
            beta(m[(t + 5) % 8]);
-    auto u = power<4, P128>(x ^ beta(z), E128) + s0(y ^ w) + ch(y, z, w);
-    auto v = power<4, P128>(y ^ beta(w), E128) + s1(x ^ z) + maj(x, y, z);
+    auto u =
+        round_power<4, P128>(x ^ beta(z), steps128) + s0(y ^ w) + ch(y, z, w);
+    auto v =
+        round_power<4, P128>(y ^ beta(w), steps128) + s1(x ^ z) + maj(x, y, z);
     auto r = (~x).r(99) + (~y).r(7) + z + ~w + m[t] +
              small_fixed<4, p128>(z, powers128);
     auto s = (~z).r(99) + w.r(7) + y + ~x + cast<4>(rc[i]);
@@ -667,10 +749,11 @@ F __noinline__ void middle(State (&states)[K], B (&schedule)[K][8]) {
       int t = i % 8;
       n[t] = beta(n[(t + 1) % 8]) + beta(n[(t + 2) % 8]) +
              beta(n[(t + 6) % 8]) + beta(n[(t + 7) % 8]);
-      B j = power<8, P256>(h.r(245) ^ l, E256) + beta(h ^ l);
-      B k = power<8, P256>(h ^ beta(~l), E256) + mixG(h, l);
-      B r = mixG(j, k) + power<8, P256>(j, E256) + rc[i];
-      B s = mixG(r, beta(l)) + power<8, P256>(k, E256) + n[t] + ch(j, k, r);
+      B j = round_power<8, P256>(h.r(245) ^ l, steps256) + beta(h ^ l);
+      B k = round_power<8, P256>(h ^ beta(~l), steps256) + mixG(h, l);
+      B r = mixG(j, k) + round_power<8, P256>(j, steps256) + rc[i];
+      B s = mixG(r, beta(l)) + round_power<8, P256>(k, steps256) + n[t] +
+            ch(j, k, r);
 
       Row &row = rows[u];
       row.j = j;

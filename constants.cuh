@@ -1,14 +1,14 @@
 constexpr unsigned P64 = 59 ;
 constexpr unsigned p64 = 1469 ;
-D U<2> E64 = {{0xc4763fa1u,0x8cc1751u}};
+constexpr U<2> E64 = {{0xc4763fa1u,0x8cc1751u}};
 D U<2> g64 = {{0x1cf497f2u,0x7b484f6cu}};
 constexpr unsigned P128 = 159 ;
 constexpr unsigned p128 = 15449 ;
-D U<4> E128 = {{0xac6a65b3u,0xfa5aa27fu,0x5d1724au,0x928a70e9u}};
+constexpr U<4> E128 = {{0xac6a65b3u,0xfa5aa27fu,0x5d1724au,0x928a70e9u}};
 D U<4> g128 = {{0x64cdffc9u,0xb223833fu,0x221a0804u,0x77c60c1du}};
 constexpr unsigned P256 = 189 ;
 constexpr unsigned p256 = 36113 ;
-D U<8> E256 = {{0xdcf6c2a9u,0xa30182cdu,0x6a936438u,0x2d97ec3au,0x9029c0a7u,0xb27c7c72u,0x78d771adu,0x77f21ca6u}};
+constexpr U<8> E256 = {{0xdcf6c2a9u,0xa30182cdu,0x6a936438u,0x2d97ec3au,0x9029c0a7u,0xb27c7c72u,0x78d771adu,0x77f21ca6u}};
 D U<8> g256 = {{0xb25aae2bu,0x43d782e9u,0x7317c716u,0x1d4342fau,0xee8aa6e2u,0xb1f0dd8au,0x1ca2d69cu,0x49158f5du}};
 D U<2> base[] = { {{0xeb2ae2d6u,0xf70c6462u}},
 {{0xc353f73eu,0x927cb0e2u}},

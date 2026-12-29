@@ -139,14 +139,16 @@ class BatchTuner:
         self.fast_start = bc and name.strip().endswith("RTX 5090")
         self.sizes = (
             2048, 4096, 5440, 8192, 10880, 16384, 21760, 30720, 32768, 43520,
-            49152, 61440, 65536, 87040, 104448, 130560, 139264, 174080, 217600
+            49152, 61440, 65536, 87040, 98304, 104448, 130560, 139264, 174080,
+            196608, 217600, 278528
         ) if bc else (
             1 << 20, 1 << 21, 1 << 22, 1 << 23, 1 << 24, 1 << 25, 1 << 26
         )
         if self.fast_start:
             # 6, 7 and 8 warps per SM across 170 SMs. Keep smaller fallbacks.
             self.sizes = (2048, 4096, 5440, 8192, 10880, 16384, 21760, 32640, 38080, 43520,
-                          54400, 65280, 76160, 87040, 108800, 136000, 163200, 190400, 217600)
+                          54400, 65280, 76160, 87040, 108800, 136000, 163200, 190400, 217600,
+                          261120, 304640, 348160)
         self.restart()
 
     def restart(self):
@@ -202,7 +204,7 @@ class BatchTuner:
                 if rate * 1.02 >= self.peak_rate:
                     self.best = rate, n
             index = self.sizes.index(n)
-            if index and (n > 163200 or self.best is None):
+            if index and (n > 261120 or self.best is None):
                 self.batch = self.sizes[index - 1]
                 return report
             self.best = self.best or (rate, n)

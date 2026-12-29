@@ -13,7 +13,7 @@ namespace {
 struct Work {
   Byte header[80], target[32];
 };
-constexpr int kBc3Group = 5;
+constexpr int kBc3Group = 8;
 cudaError_t ensure_windows(int id, int &threads) {
   struct Setup {
     std::mutex lock;
@@ -40,27 +40,32 @@ cudaError_t ensure_windows(int id, int &threads) {
   auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
   if (status != cudaSuccess)
     return status;
-  PointTable table = {nullptr, 16};
-  if (threads == 256 && free_bytes >= (size_t(6) << 30)) {
-    status =
-        cudaMalloc(&table.data, size_t(Window<20>::entries) * sizeof(Point));
-    if (status == cudaSuccess)
-      table.width = 20;
-    else if (status == cudaErrorMemoryAllocation)
-      cudaGetLastError();
-    else
+  PointTable table = {};
+  int entries = 0;
+  // Prefer the larger tables only on cards with ample free memory.
+  // Try the next size on allocation pressure, not on unrelated CUDA errors.
+  for (int width : {22, 20, 16}) {
+    if (width == 22 && (threads != 256 || free_bytes < (size_t(24) << 30)))
+      continue;
+    if (width == 20 && (threads != 256 || free_bytes < (size_t(6) << 30)))
+      continue;
+    entries = width == 22   ? Window<22>::entries
+              : width == 20 ? Window<20>::entries
+                            : Window<16>::entries;
+    status = cudaMalloc(&table.data, size_t(entries) * sizeof(Point));
+    if (status == cudaSuccess) {
+      table.width = width;
+      break;
+    }
+    if (status != cudaErrorMemoryAllocation || width == 16)
       return status;
+    cudaGetLastError();
   }
-  if (table.width == 16) {
-    status =
-        cudaMalloc(&table.data, size_t(Window<16>::entries) * sizeof(Point));
-    if (status != cudaSuccess)
-      return status;
-  }
-  int entries = table.width == 20 ? Window<20>::entries : Window<16>::entries;
   constexpr int chunk = 131072;
   for (int offset = 0; offset < entries; offset += chunk) {
-    if (table.width == 20)
+    if (table.width == 22)
+      prepare_windows<22><<<chunk / 32, 32>>>(offset, table.data);
+    else if (table.width == 20)
       prepare_windows<20><<<chunk / 32, 32>>>(offset, table.data);
     else
       prepare_windows<16><<<chunk / 32, 32>>>(offset, table.data);

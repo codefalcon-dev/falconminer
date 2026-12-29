@@ -27,25 +27,25 @@ class TestTuner(unittest.TestCase):
     def test_5090_fast_start(self):
         name = "NVIDIA GeForce RTX 5090"
         tuner = BatchTuner(True, name)
-        for size, duration in [(217600, 0.095), (190400, 0.092), (163200, 0.089)]:
-            for _ in range(7 if size == 217600 else 5):
+        for size, duration in [(348160, 0.130), (304640, 0.126), (261120, 0.123)]:
+            for _ in range(7 if size == 348160 else 5):
                 self.assertEqual(tuner.choose(1 << 26), size)
                 tuner.observe(size, duration, 1, 1 << 26)
         self.assertTrue(tuner.locked)
-        self.assertEqual(tuner.batch, 217600)
+        self.assertEqual(tuner.batch, 348160)
         self.assertEqual(tuner.choose(18000), 16384)
-        self.assertEqual(tuner.choose(1 << 26), 217600)
+        self.assertEqual(tuner.choose(1 << 26), 348160)
         self.assertEqual(BatchTuner(False, name).batch, 1 << 20)
         self.assertEqual(BatchTuner(True, name + " Laptop GPU").batch, 2048)
 
     def test_5090_latency_fallback(self):
         tuner = BatchTuner(True, "RTX 5090")
-        for n, duration in [(217600, .65), (190400, .60), (163200, .52), (136000, .41)]:
-            for _ in range(7 if n == 217600 else 5):
+        for n, duration in [(348160, .65), (304640, .60), (261120, .52), (217600, .41)]:
+            for _ in range(7 if n == 348160 else 5):
                 self.assertEqual(tuner.batch, n)
                 tuner.observe(n, duration, 1, 1 << 26)
         self.assertTrue(tuner.locked)
-        self.assertEqual(tuner.batch, 136000)
+        self.assertEqual(tuner.batch, 217600)
 
     def test_select_and_retune(self):
         for bc in (False, True):
@@ -183,7 +183,7 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(proofs), list(range(start, start + 64)))
             ordered = b"".join(proofs[n] for n in sorted(proofs))
             self.assertEqual(hashlib.sha256(ordered).hexdigest(), expected)
-            for n in (1, 2, 3, 4, 5, 6, 31, 63):
+            for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 31, 63):
                 first = start + 64 - n
                 tail = cuda.scan(0, True, header + first.to_bytes(4, "little"), b"\xff" * 32, n)
                 self.assertEqual(tail.count, n)
@@ -191,9 +191,9 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
                                  {i: proofs[i] for i in range(first, first + n)})
 
     def test_bc3_partial_block(self):
-        # Cross the 1280-candidate sm_120 block boundary with one extra nonce.
+        # Cross the 2048-candidate sm_120 block boundary with one extra nonce.
         header = bytes(range(76))
-        start = 2**32 - 1281
+        start = 2**32 - 2049
         target = ((1 << 250) - 1).to_bytes(32, "little")
 
         def scan_range(offset, n):
@@ -204,11 +204,11 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(hits), result.count)
             return hits
 
-        hits = scan_range(0, 1281)
-        self.assertEqual(hits, {**scan_range(0, 641), **scan_range(641, 640)})
+        hits = scan_range(0, 2049)
+        self.assertEqual(hits, {**scan_range(0, 1025), **scan_range(1025, 1024)})
         self.assertTrue(hits)
-        full = cuda.scan(0, True, header + start.to_bytes(4, "little"), b"\xff" * 32, 1281)
-        self.assertEqual(full.count, 1281)
+        full = cuda.scan(0, True, header + start.to_bytes(4, "little"), b"\xff" * 32, 2049)
+        self.assertEqual(full.count, 2049)
 
     def test_network_target_and_proofs(self):
         self.assertEqual(block_target("1d00ffff"), DIFF1)
