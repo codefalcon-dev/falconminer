@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from miner import BatchTuner, GATEWAY, POOLS, TICKERS, Miner
+from miner import BatchTuner, POOLS, TICKERS, Miner
 from version import NAME
 
 
@@ -21,7 +21,10 @@ def parse_args(argv=None):
     parser.add_argument("-u", "--user", help="wallet.worker or pool username; starts mining")
     parser.add_argument("-p", "--password", default=os.getenv("FALCON_PASSWORD", "x"))
     parser.add_argument("--devices", help="all, 0 or 0,2")
-    parser.add_argument("--falconlink", action="store_true", help="FJAR via gateway; override with -o")
+    parser.add_argument(
+        "--falconlink", action="store_true",
+        help="BC3 or FJAR via gateway (127.0.0.1:3333; override with -o). Select TIDES/Surge there.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--gui", action="store_true", help="Open the desktop miner (Windows default)")
     mode.add_argument("--headless", dest="gui", action="store_false", help="CLI only (Linux default)")
@@ -31,8 +34,6 @@ def parse_args(argv=None):
         args.algo = args.algo or "sha3-256t"
     if not args.gui or args.user:
         args.devices = args.devices or "all"
-    if args.falconlink and args.algo != "sha3-256t":
-        parser.error("FalconLink-Gateway supports FJAR, not BC3Hash")
     if args.benchmark:
         if args.user or args.url or args.falconlink or args.list_devices or args.self_test:
             parser.error("--benchmark runs offline; use only -a and --devices")
@@ -47,11 +48,13 @@ def parse_args(argv=None):
 async def cli(miner, args):
     miner.start(
         args.algo,
-        args.url or (GATEWAY if args.falconlink else ""),
+        args.url or "",
         args.user,
         args.password,
         args.devices,
+        falconlink=args.falconlink,
     )
+    source = "gateway " if args.falconlink else ""
     try:
         while not miner.task.done():
             done, _ = await asyncio.wait([miner.task], timeout=5)
@@ -61,9 +64,9 @@ async def cli(miner, args):
                 print(
                     " | ".join(f"GPU {i}: {miner.rates[i]:,.1f} H/s" for i in miner.selected),
                     f" | 60s avg | {miner.accepted} accepted / {miner.rejected} rejected"
-                    f" | accepted work (session est.): {miner.accepted_hps():,.1f} H/s"
+                    f" | {source}accepted work (session est.): {miner.accepted_hps():,.1f} H/s"
                     f" | rig (60s): {sum(miner.rates):,.1f} H/s"
-                    f" | accepted work ({int(seconds)}s, {count} shares): {recent:,.1f} H/s"
+                    f" | {source}accepted work ({int(seconds)}s, {count} shares): {recent:,.1f} H/s"
                     f" | {TICKERS[miner.algo]} lifetime blocks: {miner.blocks if miner.blocks is not None else '--'}",
                     flush=True,
                 )

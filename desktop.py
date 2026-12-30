@@ -275,6 +275,8 @@ class Desktop:
             title.pack(fill="x")
             if name == "BLOCKS":
                 self.block_title = title
+            elif name == "ACCEPTED":
+                self.accepted_title = title
             val = label(box, "--", 20, color, True)
             val.pack(fill="x", pady=(3, 0))
             self.values.append(val)
@@ -449,7 +451,7 @@ class Desktop:
             choice.state(["selected" if selected else "!selected"])
         if self.previous in self.urls:
             self.urls[self.previous] = self.url.get()
-        routes = [DIRECT, LINK, CUSTOM] if algo == "sha3-256t" else [DIRECT, CUSTOM]
+        routes = [DIRECT, LINK, CUSTOM]
         self.connection.configure(values=routes)
         if self.mode.get() not in routes:
             self.mode.set(DIRECT)
@@ -459,7 +461,7 @@ class Desktop:
         self.hint.configure(
             fg=MUTED,
             text={
-                LINK: "Use your FJAR gateway's miner port and payout address.",
+                LINK: f"{TICKERS[algo]}: use the gateway miner port and payout address. Choose TIDES or Surge on the gateway.",
                 CUSTOM: "Stratum V1: stratum+tcp://host:port or stratum+ssl://host:port.",
                 DIRECT: "Connect directly to CodeFalcon. Never enter a private key or seed phrase.",
             }[mode],
@@ -577,6 +579,7 @@ class Desktop:
                         self.user.get(),
                         self.password.get(),
                         ids,
+                        self.mode.get() == LINK,
                     )
                 )
             )
@@ -658,8 +661,10 @@ class Desktop:
             self.draw()
         estimate = rate(s["accepted_hps"]) if s["accepted"] else "--"
         recent, count, seconds = s["accepted_window"]
+        self.accepted_title.configure(text="GW ACCEPTED" if s["falconlink"] else "ACCEPTED")
+        source = "Gateway" if s["falconlink"] else "Accepted"
         self.pool_rate.configure(
-            text=f"Accepted: {estimate} session  /  {rate(recent)} ({int(seconds)}s, {count} shares)"
+            text=f"{source}: {estimate} session  /  {rate(recent)} ({int(seconds)}s, {count} shares)"
         )
         if self.last_log != s["events"]:
             self.last_log = s["events"]

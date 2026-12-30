@@ -327,6 +327,47 @@ class TestMiner(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cuda.scan(0, False, header, lower, 1).count, 0)
         self.assertEqual(cuda.scan(0, False, header, h, 1).count, 1)
 
+    async def test_bc3_gateway_reissued_job(self):
+        # Gateway v0.16 can send a job before authorization and reissue it
+        # with a fixed local difficulty but an unchanged upstream exponent.
+        miner = Miner()
+        seen = asyncio.get_running_loop().create_future()
+
+        async def gateway(reader, writer):
+            try:
+                await reader.readline()
+                def send(**msg):
+                    writer.write((json.dumps(msg) + "\n").encode())
+
+                send(id=1, result=[[], "01020304", 8])
+                send(method="mining.set_difficulty", params=[0.0008])
+                send(method="mining.notify", params=JOB)
+                auth = json.loads(await reader.readline())
+                seen.set_result(auth["params"])
+                send(id=2, result=True)
+                send(method="mining.set_difficulty", params=[0.01])
+                send(method="mining.notify", params=JOB)
+                await reader.read()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(gateway, "127.0.0.1", 0) as server:
+            addr = "127.0.0.1:" + str(server.sockets[0].getsockname()[1])
+            with patch("cuda.scan", wraps=cuda.scan) as scan:
+                miner.start("bc3hash", addr, "wallet.rig", "d=0.01", "0", falconlink=True)
+                try:
+                    self.assertEqual(await asyncio.wait_for(seen, 3), ["wallet.rig", "d=0.01"])
+                    expected = (DIFF1 * 100 - 1).to_bytes(32, "little")
+                    for _ in range(500):
+                        if scan.called and scan.call_args.args[3] == expected:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(miner.snapshot()["falconlink"])
+                    self.assertTrue(scan.call_args.args[1])
+                    self.assertEqual(scan.call_args.args[3], expected)
+                finally:
+                    await miner.stop()
+
     async def exercise(self, bc, blocks=False):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

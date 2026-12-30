@@ -118,12 +118,16 @@ def endpoint(url):
     return p.hostname, p.port, p.scheme != "stratum+tcp"
 
 
-def difficulty(value):
+def difficulty(value, *, exclusive=False):
     d = Decimal(str(value))
     if not d.is_finite() or not Decimal("1e-90") <= d <= Decimal("1e80"):
         raise ValueError("Invalid difficulty")
     a, b = d.as_integer_ratio()
-    return min(MAX, DIFF1 * b // a).to_bytes(32, "little")
+    # FalconLink checks proof < threshold; CUDA compares proof <= target.
+    target = DIFF1 * b // a - int(exclusive)
+    if target < 0:
+        raise ValueError("Invalid gateway difficulty")
+    return min(MAX, target).to_bytes(32, "little")
 
 
 def digest(data):
@@ -282,6 +286,7 @@ class Miner:
         self.final_window = (0.0, 0, 0.0)
         self.final_accepted_hps = 0.0
         self.accepted = self.rejected = self.latency = 0
+        self.falconlink = False
         self.url = self.algo = ""
         self.started = None
 
@@ -350,9 +355,10 @@ class Miner:
             "history": list(self.history),
             "pools": POOLS,
             "gateway": GATEWAY,
+            "falconlink": self.falconlink,
         }
 
-    def start(self, algo, url, user, password, devices):
+    def start(self, algo, url, user, password, devices, falconlink=False):
         if self.task and not self.task.done():
             raise ValueError("Stop the current session first")
         algo = algo.lower()
@@ -364,9 +370,13 @@ class Miner:
             ids = [int(i) for i in devices.split(",")]
         if len(set(ids)) != len(ids) or any(i not in range(len(self.names)) for i in ids):
             raise ValueError("Invalid GPU selection")
-        address = endpoint(url or POOLS[algo])
+        url = url or (GATEWAY if falconlink else POOLS[algo])
+        address = endpoint(url)
         self.reset()
-        self.algo, self.url, self.selected = algo, url or POOLS[algo], ids
+        self.falconlink = falconlink
+        if falconlink:
+            self.log(f"FalconLink {TICKERS[algo]} / gateway accepts may include local-only shares")
+        self.algo, self.url, self.selected = algo, url, ids
         self.tuners = {i: BatchTuner.for_device(algo == "bc3hash", self.names[i], i) for i in ids}
         self.started = time.monotonic()
         self.state = "Connecting"
@@ -421,7 +431,7 @@ class Miner:
         job = None
         generation = 0
         subscribed = authorized = False
-        target = difficulty(1)
+        target = difficulty(1, exclusive=self.falconlink)
         pending = {}
         serial = 2
         seen = deque(maxlen=128)
@@ -443,6 +453,7 @@ class Miner:
             job = {
                 "params": params,
                 "target": effective,
+                "assigned_target": target,
                 # Freeze the assigned pool target, not the easier of pool and network.
                 "share_work": (1 << 256) / (1 + int.from_bytes(target, "little")),
                 "network": network,
@@ -471,7 +482,7 @@ class Miner:
                     reply = NAME if method == "client.get_version" else "pong"
                     writer.write((json.dumps({"id": i, "result": reply, "error": None}) + "\n").encode())
                 elif method == "mining.set_difficulty":
-                    target = difficulty(args[0])
+                    target = difficulty(args[0], exclusive=self.falconlink)
                     self.log(f"Share difficulty {args[0]}")
                 elif method == "mining.set_target":
                     target = int(args[0], 16).to_bytes(32, "little")
@@ -479,7 +490,9 @@ class Miner:
                     if not subscribed:
                         raise ValueError("Job before subscription")
                     key = json.dumps(args[:8])
-                    if key not in seen:
+                    # A fixed-difficulty authorization can reissue the same job.
+                    changed = self.falconlink and job and job["assigned_target"] != target
+                    if key not in seen or (changed and args[8]):
                         seen.append(key)
                         assign(args)
                 elif method == "mining.set_extranonce" or i == 1:

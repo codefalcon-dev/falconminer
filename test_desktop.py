@@ -13,6 +13,13 @@ from falcon import parse_args
 
 
 class ModeTests(unittest.TestCase):
+    def test_falconlink_cli(self):
+        opts = ["--headless", "--falconlink", "-u", "wallet.rig"]
+        self.assertEqual(parse_args(opts).algo, "sha3-256t")
+        args = parse_args(opts + ["-a", "bc3hash", "-o", "localhost:3344", "-p", "d=0.01"])
+        self.assertTrue(args.falconlink)
+        self.assertEqual((args.algo, args.url, args.password), ("bc3hash", "localhost:3344", "d=0.01"))
+
     def test_defaults(self):
         with patch.object(sys, "platform", "linux"):
             self.assertFalse(parse_args(["-u", "wallet.rig"]).gui)
@@ -62,6 +69,24 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(str(app.values[3]["text"]), expected)
             app.render(snapshot)
             self.assertEqual(str(app.values[3]["text"]), expected)
+
+    def test_bc3_gateway_profile(self):
+        app = self.open_app("-a", "bc3hash", "--falconlink")
+        from desktop import LINK
+        from miner import GATEWAY
+
+        self.assertIn(LINK, app.connection["values"])
+        self.assertEqual(app.url.get(), GATEWAY)
+        self.assertIn("BC3", app.hint["text"])
+        app.url.set("stratum+tcp://localhost:3344")
+        app.algo_buttons["FJAR"].invoke()
+        app.mode.set(LINK)
+        app.change_route()
+        self.assertEqual(app.url.get(), GATEWAY)
+        self.shutdown(app)
+        app = self.open_app("-a", "bc3hash")
+        self.assertEqual(app.mode.get(), LINK)
+        self.assertEqual(app.url.get(), "stratum+tcp://localhost:3344")
 
     def test_profiles(self):
         app = self.open_app()
